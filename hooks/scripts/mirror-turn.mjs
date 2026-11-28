@@ -158,7 +158,22 @@ function markerIsLive(connectionId, marker, { dir = CONNECTIONS_DIR, now = Date.
  * Preserves `startedAt`, `workSubject`, and `pickedUp` when the turn is already live
  * (including across `held: true` Stops) unless a new explicit value is supplied.
  */
-function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined } = {}) {
+function extractPickupAttemptId(res) {
+  if (!res || typeof res !== 'object') return null
+  if (typeof res.attempt_id === 'string' && res.attempt_id.trim()) return res.attempt_id.trim()
+  const text = res?.content?.[0]?.text ?? res?.result?.content?.[0]?.text
+  if (typeof text === 'string') {
+    try {
+      const parsed = JSON.parse(text)
+      if (typeof parsed?.attempt_id === 'string' && parsed.attempt_id.trim()) return parsed.attempt_id.trim()
+    } catch {
+      /* ignore */
+    }
+  }
+  return null
+}
+
+function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined } = {}) {
   if (!connectionId) return null
   // A turn that is already live keeps its start. A held turn's start bounds which
   // background jobs belong to it (backgroundHoldDecision), so a wake-up prompt must
@@ -176,11 +191,20 @@ function writeTurnMarker(connectionId, { held = false, workSubject = undefined, 
     : existingLive
       ? Boolean(existing?.pickedUp)
       : false
+  const resolvedAttemptId =
+    workSubjectAttemptId !== undefined
+      ? typeof workSubjectAttemptId === 'string' && workSubjectAttemptId.trim()
+        ? workSubjectAttemptId.trim()
+        : null
+      : existingLive && typeof existing?.workSubjectAttemptId === 'string' && existing.workSubjectAttemptId.trim()
+        ? existing.workSubjectAttemptId.trim()
+        : null
   const next = {
     startedAt,
     ...(held ? { held: true } : {}),
     ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
     ...(resolvedPickedUp ? { pickedUp: true } : {}),
+    ...(resolvedAttemptId ? { workSubjectAttemptId: resolvedAttemptId } : {}),
   }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })
@@ -1490,6 +1514,7 @@ async function main() {
   try {
     let promptWorkSubject = undefined
     let promptPickedUp = undefined
+    let promptWorkSubjectAttemptId = undefined
 
     // A prompt typed at this terminal opens the owner's own turn, admitted with the
     // connection capability BEFORE the model starts, so every write it makes names
@@ -1519,7 +1544,7 @@ async function main() {
         }
       } else {
         try {
-          await mcpToolsCall({
+          const pickupRes = await mcpToolsCall({
             mcpUrl,
             token,
             name: 'report_pickup',
@@ -1527,6 +1552,7 @@ async function main() {
             timeoutMs: 5_000,
           })
           promptPickedUp = true
+          promptWorkSubjectAttemptId = extractPickupAttemptId(pickupRes) || undefined
         } catch {
           /* non-fatal — heartbeat_connection below still reports busy + work_subject */
         }
@@ -1548,6 +1574,26 @@ async function main() {
         promptPickedUp = true
         if (!promptWorkSubject) {
           promptWorkSubject = normalizeWorkSubject({ kind: 'command', id: namedCommands.at(-1).messageId })
+        }
+      } else if (promptWorkSubject && promptWorkSubject.kind !== 'command') {
+        // CRITICAL (decisions 6459a009 & a2d9f38f): if a room command or local turn
+        // is already parked waiting on background work (`existing.held === true` or
+        // open `.turn-commands.jsonl`), a check job or notice delivered during that
+        // pause must NOT overwrite the still-working parent command's `workSubject`
+        // or trigger a non-command `report_pickup` onto that parent attempt.
+        const existingMarker = readTurnMarker(connectionId)
+        const existingLive = markerIsLive(connectionId, existingMarker)
+        const openTurnCommands = readTurnCommands(connectionId, { dir: CONNECTIONS_DIR })
+        const existingSubject = existingLive ? normalizeWorkSubject(existingMarker?.workSubject) : null
+        const parentCommandOrLocalActive = Boolean(
+          existingLive &&
+            (openTurnCommands.length > 0 ||
+              existingSubject?.kind === 'command' ||
+              existingSubject?.kind === 'terminal'),
+        )
+        if (parentCommandOrLocalActive) {
+          promptWorkSubject = existingSubject || undefined
+          promptPickedUp = true
         }
       }
     }
@@ -1597,7 +1643,13 @@ async function main() {
     const activeMarker = turnActive
       ? writeTurnMarker(connectionId, {
           held: !!backgroundHold,
-          ...(mode === 'user_prompt' ? { workSubject: promptWorkSubject, pickedUp: promptPickedUp } : {}),
+          ...(mode === 'user_prompt'
+            ? {
+                workSubject: promptWorkSubject,
+                pickedUp: promptPickedUp,
+                ...(promptWorkSubjectAttemptId ? { workSubjectAttemptId: promptWorkSubjectAttemptId } : {}),
+              }
+            : {}),
         })
       : null
     if (!turnActive) clearTurnMarker(connectionId)

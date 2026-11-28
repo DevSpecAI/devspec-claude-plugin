@@ -37,15 +37,32 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SNAKE_TOOL_RE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/i
 const GIT_BRANCH_RE = /^[a-z0-9._-]+\/[a-z0-9._/-]*…?$/i
 
-/** Throttle routine tool updates to avoid flooding DevSpec while keeping domain events instant. */
+/**
+ * Throttle routine tool updates to avoid flooding DevSpec while keeping domain events instant.
+ * 2 seconds balances live UI responsiveness against MCP write rate during rapid tool bursts.
+ */
 export const TRAIL_THROTTLE_MS = 2_000
-/** Cap stored transcript scan tail so huge sessions stay sub-millisecond. */
-const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024
-/** Cap events per turn payload so trail posts stay bounded and snappy. */
-const MAX_TRAIL_EVENTS = 80
+/**
+ * Wire payload headroom under DevSpecV2's documented 100 KB `MAX_WORK_TRAIL_CHARS`
+ * limit (packages/mcp-server/src/session-message-trail.ts). If a single turn
+ * ever exceeds this wire budget, earlier steps are explicitly noted as omitted
+ * rather than dropped silently (requirements 3c5147a7 & 91d7b47c).
+ */
+const DEVSPEC_WIRE_TRAIL_MAX_BYTES = 96_000
+/** Single-line tool-argument preview bound for Activity rows (visibly marked with `…` when shortened). */
 const MAX_ARGS_CHARS = 300
+/** Short tool-result preview bound for Activity rows (visibly marked with `…` when shortened). */
 const MAX_RESULT_CHARS = 400
+/** Thinking-snippet bound per event for Technical details rows (visibly marked with `…` when shortened). */
 const MAX_THINKING_CHARS = 1_200
+/** Single-line domain title / correlation-id display bound matching DevSpec Activity card width (`…` when shortened). */
+const MAX_TITLE_OR_ID_CHARS = 200
+/** Single-line thinking summary preview bound in plain-text companion trails (`…` when shortened). */
+const MAX_PLAIN_THINKING_PREVIEW_CHARS = 140
+/** Inline argument preview bound in plain-text companion trail bullets (`…` when shortened). */
+const MAX_PLAIN_ARG_PREVIEW_CHARS = 100
+/** Per-request HTTP timeout for best-effort trail posts so PostToolUse hooks never stall Claude Code's hook budget. */
+const TRAIL_POST_TIMEOUT_MS = 8_000
 
 /**
  * Redact common tokens, API keys, auth headers, and private keys before any tool
@@ -154,11 +171,13 @@ const DEVSPEC_DOMAIN_VERBS = new Map([
   ['resolve_task_flag', { domain: 'conflict', action: 'resolved' }],
   ['resolve_memory_flag', { domain: 'conflict', action: 'resolved' }],
   ['resolve_resource_flag', { domain: 'conflict', action: 'resolved' }],
-  ['claim_check_job', { domain: 'conflict', action: 'claimed' }],
-  ['record_check_rulings', { domain: 'conflict', action: 'ruled' }],
 ])
 
-/** Host-internal / transport tools that must never clutter the room's Activity feed. */
+/**
+ * Host-internal, transport, and check-job plumbing tools that must never clutter
+ * the room's Activity feed or leak check work onto a person's command trail
+ * (decisions a2d9f38f & c1791ffa).
+ */
 const IGNORED_TOOLS = new Set([
   'post_session_message',
   'poll_connection',
@@ -171,6 +190,8 @@ const IGNORED_TOOLS = new Set([
   'report_complete',
   'report_request',
   'get_connection_dispatch',
+  'claim_check_job',
+  'record_check_rulings',
 ])
 
 /** Map Claude Code built-in tool names to DevSpec's canonical lowercase tool names. */
@@ -274,15 +295,46 @@ function toolResponseIsError(toolResponse, explicitIsError = false) {
   return false
 }
 
+function formatStructuredRefusalSummary(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return ''
+  const delivery = parsed.delivery && typeof parsed.delivery === 'object' ? parsed.delivery : null
+  const fields = []
+  const outcome = parsed.outcome ?? delivery?.outcome
+  if (typeof outcome === 'string' && outcome.trim()) fields.push(`outcome=${outcome.trim()}`)
+  const reason = parsed.reason ?? delivery?.reason
+  if (typeof reason === 'string' && reason.trim() && reason.trim() !== outcome) fields.push(`reason=${reason.trim()}`)
+  const code = parsed.code ?? parsed.error_code
+  if (typeof code === 'string' && code.trim()) fields.push(`code=${code.trim()}`)
+  if (typeof delivery?.status === 'string' && delivery.status.trim()) fields.push(`delivery=${delivery.status.trim()}`)
+  const terminal = typeof parsed.terminal === 'boolean' ? parsed.terminal : typeof delivery?.terminal === 'boolean' ? delivery.terminal : undefined
+  if (terminal !== undefined) fields.push(`terminal=${terminal}`)
+  const retryable = typeof parsed.retryable === 'boolean' ? parsed.retryable : typeof delivery?.retryable === 'boolean' ? delivery.retryable : undefined
+  if (retryable !== undefined) fields.push(`retryable=${retryable}`)
+  const awaitingInput = typeof parsed.awaiting_input === 'boolean' ? parsed.awaiting_input : typeof delivery?.awaiting_input === 'boolean' ? delivery.awaiting_input : undefined
+  if (awaitingInput !== undefined) fields.push(`awaiting_input=${awaitingInput}`)
+  if (typeof parsed.field === 'string' && parsed.field.trim()) fields.push(`field=${parsed.field.trim()}`)
+  if (typeof parsed.limit === 'number') fields.push(`limit=${parsed.limit}`)
+  if (typeof parsed.actual === 'number') fields.push(`actual=${parsed.actual}`)
+  const errMsg =
+    (typeof parsed.error === 'string' && parsed.error.trim()) ||
+    (typeof parsed.message === 'string' && parsed.message.trim()) ||
+    ''
+  if (errMsg) fields.push(errMsg.split('\n').map((l) => l.trim()).filter(Boolean).join(' '))
+  if (typeof parsed.next === 'string' && parsed.next.trim()) fields.push(`next=${parsed.next.trim()}`)
+  return fields.join(' · ')
+}
+
 function summarizeToolResult(toolResponse, isError) {
   const raw = extractMcpTextPayload(toolResponse)
   const parsed = parseMaybeJson(raw)
   if (isError) {
-    const errText =
-      (parsed && typeof parsed.error === 'string' ? parsed.error : '') ||
-      (parsed && typeof parsed.message === 'string' ? parsed.message : '') ||
-      raw
-    return clampLine(errText.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 2).join(' '), MAX_RESULT_CHARS)
+    // Preserve structured refusal fields (outcome, reason, code, delivery, terminal,
+    // retryable, awaiting_input, limit/actual, next) instead of flattening JSON errors
+    // to a plain sentence (requirement 4e32d1a5).
+    const structured = formatStructuredRefusalSummary(parsed)
+    if (structured) return clampLine(structured, MAX_RESULT_CHARS)
+    const errText = raw || ''
+    return clampLine(errText.split('\n').map((l) => l.trim()).filter(Boolean).join(' '), MAX_RESULT_CHARS)
   }
   if (parsed) {
     const summary = parsed.summary || parsed.status || parsed.outcome || parsed.note || parsed.message
@@ -324,7 +376,7 @@ function extractDomainMetadata(toolInput, toolResponse) {
     input.name,
   ]
   const rawTitle = titleCandidates.find((v) => typeof v === 'string' && isHumanTitle(v))
-  const title = rawTitle ? clampLine(rawTitle, 200) : undefined
+  const title = rawTitle ? clampLine(rawTitle, MAX_TITLE_OR_ID_CHARS) : undefined
   return { id, title }
 }
 
@@ -356,7 +408,7 @@ export function buildToolTrailEntry({
   const failed = toolResponseIsError(toolResponse, isError)
   const status = failed ? 'error' : 'ok'
   const result = summarizeToolResult(toolResponse, failed)
-  const correlationId = typeof toolUseId === 'string' && toolUseId.trim() ? clampLine(toolUseId.trim(), 200) : undefined
+  const correlationId = typeof toolUseId === 'string' && toolUseId.trim() ? clampLine(toolUseId.trim(), MAX_TITLE_OR_ID_CHARS) : undefined
   const key = correlationId ? `tool:${correlationId}` : `tool:${normalized}:${occurredAt}`
 
   const domainSpec = DEVSPEC_DOMAIN_VERBS.get(normalized)
@@ -458,28 +510,11 @@ export function readTurnToolEvents(connectionId, turn, dir) {
  * Session JSONL transcript reader (thinking + tool_use/tool_result)  *
  * ------------------------------------------------------------------ */
 
-function readFileTail(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
-  let fd
+function readTranscriptText(filePath) {
   try {
-    const stat = fs.statSync(filePath)
-    if (stat.size <= 0) return ''
-    const start = Math.max(0, stat.size - maxBytes)
-    const length = stat.size - start
-    fd = fs.openSync(filePath, 'r')
-    const buf = Buffer.allocUnsafe(length)
-    const read = fs.readSync(fd, buf, 0, length, start)
-    let text = buf.subarray(0, read).toString('utf8')
-    if (start > 0) {
-      const nl = text.indexOf('\n')
-      text = nl >= 0 ? text.slice(nl + 1) : ''
-    }
-    return text
+    return fs.readFileSync(filePath, 'utf8')
   } catch {
     return ''
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd) } catch { /* ignore */ }
-    }
   }
 }
 
@@ -489,7 +524,7 @@ function readFileTail(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
  */
 export function extractTranscriptTrailEntries(transcriptPath, sinceMs) {
   if (!transcriptPath || typeof transcriptPath !== 'string' || !Number.isFinite(sinceMs)) return []
-  const text = readFileTail(transcriptPath)
+  const text = readTranscriptText(transcriptPath)
   if (!text) return []
 
   const cutoff = sinceMs - 2_000
@@ -590,7 +625,7 @@ function assignStableSeqs(connectionId, turn, entries, delegation, dir) {
   let mutated = false
 
   const events = []
-  for (const entry of entries.slice(-MAX_TRAIL_EVENTS)) {
+  for (const entry of entries) {
     let seq = seqByKey[entry.key]
     if (!Number.isInteger(seq)) {
       seq = nextSeq++
@@ -613,6 +648,21 @@ function assignStableSeqs(connectionId, turn, entries, delegation, dir) {
   }
 
   events.sort((a, b) => a.seq - b.seq)
+  // Keep every turn event unless the serialized array would exceed DevSpecV2's
+  // documented 100 KB wire cap (`DEVSPEC_WIRE_TRAIL_MAX_BYTES`); if so, drop
+  // oldest entries AND prepend an explicit visible omission notice (3c5147a7).
+  let omitted = 0
+  while (events.length > 1 && Buffer.byteLength(JSON.stringify(events), 'utf8') > DEVSPEC_WIRE_TRAIL_MAX_BYTES) {
+    events.shift()
+    omitted += 1
+  }
+  if (omitted > 0) {
+    events.unshift({
+      seq: 0,
+      kind: 'thinking',
+      text: `… (${omitted} earlier step${omitted === 1 ? '' : 's'} omitted to fit DevSpec 100 KB trail limit)`,
+    })
+  }
   return events
 }
 
@@ -627,13 +677,18 @@ export function renderTrailText(events, ownedLines = [], turn = null) {
   const lines = []
   for (const event of events) {
     if (event.kind === 'thinking') {
-      const firstLine = String(event.text || '').split('\n')[0] || ''
-      if (firstLine) lines.push(`- Thought: ${clampLine(firstLine, 140)}`)
+      const textLines = String(event.text || '').split('\n').map((l) => l.trim()).filter(Boolean)
+      const firstLine = textLines[0] || ''
+      if (firstLine) {
+        const preview = clampLine(firstLine, MAX_PLAIN_THINKING_PREVIEW_CHARS)
+        const withEllipsis = textLines.length > 1 && !preview.endsWith('…') ? `${preview}…` : preview
+        lines.push(`- Thought: ${withEllipsis}`)
+      }
     } else if (event.kind === 'domain') {
       const label = event.title ? `${event.action} ${event.domain}: ${event.title}` : `${event.action} ${event.domain} (${event.name})`
       lines.push(`- ${label}${event.status === 'error' ? ' (failed)' : ''}`)
     } else if (event.kind === 'tool') {
-      const argPart = event.args ? ` ${clampLine(event.args, 100)}` : ''
+      const argPart = event.args ? ` ${clampLine(event.args, MAX_PLAIN_ARG_PREVIEW_CHARS)}` : ''
       const suffix = event.status === 'error' ? ' (failed)' : event.status === 'running' ? ' (running)' : ''
       lines.push(`- ${event.name}${argPart}${suffix}`)
     } else if (event.kind === 'subagent') {
@@ -738,6 +793,18 @@ export async function updateTurnTrail(state, {
   })
   if (!trail) return { posted: 0 }
 
+  // Fence non-command diagnostic trail posts (empty `trail.identity`) on a confirmed
+  // source-less `workSubjectAttemptId` from `report_pickup({ connection_id, work_subject })`.
+  // Without an active source-less working attempt, DevSpecV2's `post_session_message`
+  // can fall back to an unrelated delivered room command's chat projection.
+  const isNonCommandDiagnosticsTrail = !trail.identity || Object.keys(trail.identity).length === 0
+  if (
+    isNonCommandDiagnosticsTrail &&
+    (typeof marker.workSubjectAttemptId !== 'string' || !marker.workSubjectAttemptId.trim())
+  ) {
+    return { posted: 0, reason: 'awaiting_work_subject_pickup' }
+  }
+
   const toolEntries = readTurnToolEvents(connectionId, marker.startedAt, dir)
   const transcriptEntries = transcriptPath ? extractTranscriptTrailEntries(transcriptPath, marker.startedAt) : []
   const mergedEntries = mergeTrailEntries(transcriptEntries, toolEntries)
@@ -751,7 +818,120 @@ export async function updateTurnTrail(state, {
     }
   }
 
-  return postLatest(connectionId, {
+  const existingState = (() => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(trailStatePath(connectionId, dir), 'utf8'))
+      return parsed?.turn === marker.startedAt ? parsed : null
+    } catch {
+      return null
+    }
+  })()
+  if (existingState?.terminalRefusal) {
+    const r = existingState.terminalRefusal
+    return {
+      posted: 0,
+      reason: 'server_refused',
+      refusal: r,
+      ...(r.delivery ? { delivery: r.delivery } : {}),
+      ...(typeof r.outcome === 'string' ? { outcome: r.outcome } : {}),
+      ...(typeof r.terminal === 'boolean' ? { terminal: r.terminal } : {}),
+      ...(typeof r.retryable === 'boolean' ? { retryable: r.retryable } : {}),
+      ...(typeof r.awaiting_input === 'boolean' ? { awaiting_input: r.awaiting_input } : {}),
+    }
+  }
+
+  let capturedRefusal = null
+  const parseRefusal = (raw) => {
+    if (!raw) return null
+    const fromStr = (str) => {
+      if (typeof str !== 'string') return null
+      const trimmed = str.trim()
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+        } catch {
+          /* fall through */
+        }
+      }
+      return trimmed ? { message: trimmed } : null
+    }
+    if (raw instanceof Error) {
+      return (
+        (raw.details && typeof raw.details === 'object' ? raw.details : null) ||
+        (raw.payload && typeof raw.payload === 'object' ? raw.payload : null) ||
+        (raw.result && typeof raw.result === 'object' ? raw.result : null) ||
+        fromStr(raw.message) || { message: String(raw.message || raw) }
+      )
+    }
+    if (typeof raw === 'object') {
+      const container = raw.result && typeof raw.result === 'object' ? raw.result : raw
+      if (Array.isArray(container.content)) {
+        for (const block of container.content) {
+          if (block && typeof block.text === 'string') {
+            const parsed = fromStr(block.text)
+            if (parsed) return parsed
+          }
+        }
+      }
+      const { isError: _isErr, content: _content, ...rest } = container
+      if (Object.keys(rest).length > 0) return rest
+    }
+    return fromStr(String(raw))
+  }
+  const normalizeRefusal = (raw) => {
+    const payload = parseRefusal(raw)
+    if (!payload) return null
+    const delivery = payload.delivery && typeof payload.delivery === 'object' ? payload.delivery : null
+    const outcome =
+      typeof payload.outcome === 'string'
+        ? payload.outcome
+        : typeof delivery?.outcome === 'string'
+          ? delivery.outcome
+          : typeof delivery?.status === 'string'
+            ? delivery.status
+            : undefined
+    const terminal =
+      typeof payload.terminal === 'boolean'
+        ? payload.terminal
+        : typeof delivery?.terminal === 'boolean'
+          ? delivery.terminal
+          : undefined
+    const retryable =
+      typeof payload.retryable === 'boolean'
+        ? payload.retryable
+        : typeof delivery?.retryable === 'boolean'
+          ? delivery.retryable
+          : undefined
+    const awaiting_input =
+      typeof payload.awaiting_input === 'boolean'
+        ? payload.awaiting_input
+        : typeof delivery?.awaiting_input === 'boolean'
+          ? delivery.awaiting_input
+          : undefined
+    return {
+      ...payload,
+      ...(delivery ? { delivery } : {}),
+      ...(outcome !== undefined ? { outcome } : {}),
+      ...(terminal !== undefined ? { terminal } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
+      ...(awaiting_input !== undefined ? { awaiting_input } : {}),
+    }
+  }
+  const persistTerminalRefusal = (refusal) => {
+    if (!refusal || (refusal.terminal !== true && refusal.retryable !== false)) return
+    const file = trailStatePath(connectionId, dir)
+    try {
+      const current = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (current?.turn === marker.startedAt) {
+        fs.writeFileSync(file, JSON.stringify({ ...current, terminalRefusal: refusal }), { mode: 0o600 })
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
+
+  const outcome = await postLatest(connectionId, {
     dir,
     now,
     build: () => {
@@ -772,7 +952,7 @@ export async function updateTurnTrail(state, {
     },
     post: async ({ events, text }) => {
       try {
-        await call({
+        const res = await call({
           mcpUrl: auth.mcpUrl,
           token: auth.token,
           name: 'post_session_message',
@@ -785,12 +965,32 @@ export async function updateTurnTrail(state, {
             trail_events: events,
             ...trail.identity,
           },
-          timeoutMs: 8_000,
+          timeoutMs: TRAIL_POST_TIMEOUT_MS,
         })
+        if (res?.isError === true || res?.result?.isError === true) {
+          capturedRefusal = normalizeRefusal(res)
+          persistTerminalRefusal(capturedRefusal)
+          return false
+        }
         return true
-      } catch {
+      } catch (err) {
+        capturedRefusal = normalizeRefusal(err)
+        persistTerminalRefusal(capturedRefusal)
         return false
       }
     },
   })
+  if (capturedRefusal) {
+    return {
+      ...outcome,
+      reason: 'server_refused',
+      refusal: capturedRefusal,
+      ...(capturedRefusal.delivery ? { delivery: capturedRefusal.delivery } : {}),
+      ...(typeof capturedRefusal.outcome === 'string' ? { outcome: capturedRefusal.outcome } : {}),
+      ...(typeof capturedRefusal.terminal === 'boolean' ? { terminal: capturedRefusal.terminal } : {}),
+      ...(typeof capturedRefusal.retryable === 'boolean' ? { retryable: capturedRefusal.retryable } : {}),
+      ...(typeof capturedRefusal.awaiting_input === 'boolean' ? { awaiting_input: capturedRefusal.awaiting_input } : {}),
+    }
+  }
+  return outcome
 }

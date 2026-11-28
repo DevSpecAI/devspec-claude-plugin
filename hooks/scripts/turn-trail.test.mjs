@@ -22,6 +22,7 @@ import {
   extractTranscriptTrailEntries,
   recordTurnToolEvent,
   redactTrailText,
+  renderTrailText,
   updateTurnTrail,
 } from './turn-trail.mjs'
 import { extractWakeWorkSubject, normalizeWorkSubject } from './work-subject.mjs'
@@ -119,6 +120,34 @@ describe('buildToolTrailEntry & secret redaction', () => {
       buildToolTrailEntry({ toolName: 'Monitor', toolInput: { command: 'node devspec-remote-wait.mjs --stream' } }),
       null,
     )
+
+    // Structured JSON tool-error refusals preserve outcome/terminal/retryable/awaiting_input/next (requirement 4e32d1a5).
+    const refusedTool = buildToolTrailEntry({
+      toolName: 'mcp__plugin_devspec_devspec__update_task',
+      toolInput: { task_id: TASK_ID },
+      toolResponse: {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            outcome: 'version_conflict',
+            terminal: false,
+            retryable: true,
+            awaiting_input: false,
+            error: 'Task version mismatch',
+            next: 'Re-read task and retry',
+          }),
+        }],
+      },
+      isError: true,
+    })
+    assert.equal(refusedTool.event.status, 'error')
+    assert.match(refusedTool.event.result, /outcome=version_conflict/)
+    assert.match(refusedTool.event.result, /terminal=false/)
+    assert.match(refusedTool.event.result, /retryable=true/)
+    assert.match(refusedTool.event.result, /awaiting_input=false/)
+    assert.match(refusedTool.event.result, /Task version mismatch/)
+    assert.match(refusedTool.event.result, /next=Re-read task and retry/)
   })
 })
 
@@ -134,7 +163,11 @@ describe('live trail streaming across ALL wake types (item 2145bd84)', () => {
   ]) {
     it(`${label} turn streams phase:'trail' WITHOUT command_turn_id / command_turn_unbound and with granular trail_events`, async () => {
       const dir = tempDir()
-      const marker = { startedAt: T0, workSubject }
+      const marker = {
+        startedAt: T0,
+        workSubject,
+        workSubjectAttemptId: '99999999-9999-4999-8999-999999999999',
+      }
       fs.writeFileSync(turnMarkerPath(CONNECTION, dir), JSON.stringify(marker))
 
       // Verify turnIdentity returns {} (source-less working attempt binding)
@@ -198,9 +231,9 @@ describe('live trail streaming across ALL wake types (item 2145bd84)', () => {
         JSON.stringify({
           session_id: 'conv-1',
           transcript_path: transcript,
-          tool_name: 'mcp__plugin_devspec_devspec__record_check_rulings',
-          tool_input: { check_job_id: CHECK_JOB_ID },
-          tool_response: { content: [{ type: 'text', text: '{"ok":true,"summary":"Ruled 2 entries"}' }] },
+          tool_name: 'mcp__plugin_devspec_devspec__record_implementation',
+          tool_input: { task_id: TASK_ID },
+          tool_response: { content: [{ type: 'text', text: '{"ok":true,"summary":"Recorded implementation"}' }] },
           tool_use_id: 'toolu_d1',
         }),
         { dir, load: () => state, call, auth, now: () => T0 + 1_800, throttleMs: 2_000 },
@@ -209,7 +242,7 @@ describe('live trail streaming across ALL wake types (item 2145bd84)', () => {
       assert.equal(calls.length, 2)
       const secondEvents = calls[1].arguments.trail_events
       assert.ok(secondEvents.some((e) => e.kind === 'tool' && e.name === 'bash' && e.args === 'npm test'))
-      assert.ok(secondEvents.some((e) => e.kind === 'domain' && e.domain === 'conflict' && e.action === 'ruled'))
+      assert.ok(secondEvents.some((e) => e.kind === 'domain' && e.domain === 'implementation' && e.action === 'recorded'))
       // Stable seqs preserved across posts!
       const readSeq1 = firstArgs.trail_events.find((e) => e.kind === 'tool' && e.name === 'read').seq
       const readSeq2 = secondEvents.find((e) => e.kind === 'tool' && e.name === 'read').seq
@@ -309,5 +342,123 @@ describe('live trail streaming across ALL wake types (item 2145bd84)', () => {
     const entries = extractTranscriptTrailEntries(transcript, T0)
     assert.equal(entries.length, 1)
     assert.equal(entries[0].event.text, 'Current turn thought')
+  })
+
+  it('preserves structured refusal details (delivery, terminal, retryable, awaiting_input) from post_session_message and stops retrying terminal refusals', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-trail-refusal-'))
+    const turn = Date.now()
+    const marker = {
+      startedAt: turn,
+      workSubject: { kind: 'check_job', id: CHECK_JOB_ID },
+      workSubjectAttemptId: '99999999-9999-4999-8999-999999999999',
+    }
+    recordTurnToolEvent(CONNECTION, marker, {
+      toolName: 'Read',
+      toolInput: { file_path: '/repo/src/index.ts' },
+      toolResponse: 'ok',
+    }, { dir })
+    let callCount = 0
+    const terminalRefusalPayload = {
+      outcome: 'already_finalized',
+      terminal: true,
+      retryable: false,
+      awaiting_input: false,
+      delivery: { status: 'skipped', outcome: 'already_finalized', terminal: true, retryable: false },
+      error: 'Turn already finalized',
+    }
+    const call = async () => {
+      callCount += 1
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(terminalRefusalPayload) }],
+      }
+    }
+    try {
+      const first = await updateTurnTrail(
+        { connection_id: CONNECTION, session_id: SESSION },
+        { dir, marker, force: true, call, auth: { mcpUrl: 'http://127.0.0.1/mcp', token: 't' } },
+      )
+      assert.equal(callCount, 1)
+      assert.equal(first.reason, 'server_refused')
+      assert.equal(first.outcome, 'already_finalized')
+      assert.equal(first.terminal, true)
+      assert.equal(first.retryable, false)
+      assert.equal(first.awaiting_input, false)
+      assert.deepEqual(first.delivery, terminalRefusalPayload.delivery)
+      assert.equal(first.refusal.error, 'Turn already finalized')
+
+      // Second tick on the same terminal turn short-circuits without hitting the server again,
+      // while still returning the structured refusal details.
+      const second = await updateTurnTrail(
+        { connection_id: CONNECTION, session_id: SESSION },
+        { dir, marker, force: true, call, auth: { mcpUrl: 'http://127.0.0.1/mcp', token: 't' } },
+      )
+      assert.equal(callCount, 1)
+      assert.equal(second.terminal, true)
+      assert.equal(second.retryable, false)
+      assert.deepEqual(second.delivery, terminalRefusalPayload.delivery)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('appends ellipsis on multi-line thinking summaries in renderTrailText', () => {
+    const rendered = renderTrailText([
+      { seq: 1, kind: 'thinking', text: 'First line fits easily.\nSecond line carries details.' },
+    ])
+    assert.ok(rendered.includes('First line fits easily.…'), `expected ellipsis for multi-line thinking, got: ${rendered}`)
+  })
+
+  it('fences non-command phase:trail until workSubjectAttemptId is confirmed and ignores check-job plumbing tools', async () => {
+    // Check-job claim/ruling tools never leak into command or diagnostic trails (decisions a2d9f38f & c1791ffa).
+    assert.equal(buildToolTrailEntry({ toolName: 'mcp__devspec__claim_check_job', toolInput: { check_job_id: CHECK_JOB_ID } }), null)
+    assert.equal(buildToolTrailEntry({ toolName: 'mcp__devspec__record_check_rulings', toolInput: { check_job_id: CHECK_JOB_ID } }), null)
+
+    const dir = tempDir()
+    const turn = Date.now()
+    const markerWithoutPickup = { startedAt: turn, workSubject: { kind: 'check_job', id: CHECK_JOB_ID } }
+    recordTurnToolEvent(CONNECTION, markerWithoutPickup, {
+      toolName: 'Read',
+      toolInput: { file_path: '/repo/src/a.ts' },
+      toolResponse: 'ok',
+    }, { dir })
+    let calls = 0
+    const res = await updateTurnTrail(
+      { connection_id: CONNECTION, session_id: SESSION },
+      { dir, marker: markerWithoutPickup, force: true, call: async () => { calls += 1; return {} }, auth },
+    )
+    assert.equal(calls, 0, 'non-command trail must not post without confirmed workSubjectAttemptId')
+    assert.equal(res.reason, 'awaiting_work_subject_pickup')
+  })
+
+  it('does not silently drop events past 80 entries (requirements 3c5147a7 & 91d7b47c)', async () => {
+    const dir = tempDir()
+    const turn = Date.now()
+    const marker = {
+      startedAt: turn,
+      workSubject: { kind: 'check_job', id: CHECK_JOB_ID },
+      workSubjectAttemptId: '99999999-9999-4999-8999-999999999999',
+    }
+    for (let i = 0; i < 95; i += 1) {
+      recordTurnToolEvent(CONNECTION, marker, {
+        toolName: 'Read',
+        toolInput: { file_path: `/repo/file-${i}.ts` },
+        toolResponse: 'ok',
+        toolUseId: `toolu_${i}`,
+      }, { dir, now: turn + i * 10 })
+    }
+    const posted = []
+    await updateTurnTrail(
+      { connection_id: CONNECTION, session_id: SESSION },
+      {
+        dir,
+        marker,
+        force: true,
+        call: async (req) => { posted.push(req); return { delivery: { status: 'stored' } } },
+        auth,
+      },
+    )
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].arguments.trail_events.length, 95, 'all 95 events preserved without silent 80-entry truncation')
   })
 })

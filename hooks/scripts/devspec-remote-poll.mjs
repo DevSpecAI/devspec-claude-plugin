@@ -96,7 +96,7 @@ import {
 import { DISMISSAL_KIND, questionEventStartVersion, questionEventAck, questionEventAckArguments, questionEventOffers, persistedDismissalDisposition } from './question-dismissal-events.mjs'
 import { attachmentFromPoll } from './local-turn.mjs'
 import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liveness.mjs'
-import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, recordTurnCommands } from './turn-commands.mjs'
+import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
 import { isNonCommandWorkSubject, normalizeWorkSubject, workSubjectKey } from './work-subject.mjs'
 import {
@@ -372,7 +372,22 @@ function readTurnMarker(connectionId) {
  * already live so owned background work is never detached, and records the exact
  * `workSubject` so keepalives, polls, and non-command pickups never guess.
  */
-function writeTurnMarker(connectionId, { workSubject = undefined, pickedUp = undefined } = {}) {
+function extractPickupAttemptId(res) {
+  if (!res || typeof res !== 'object') return null
+  if (typeof res.attempt_id === 'string' && res.attempt_id.trim()) return res.attempt_id.trim()
+  const text = res?.content?.[0]?.text ?? res?.result?.content?.[0]?.text
+  if (typeof text === 'string') {
+    try {
+      const parsed = JSON.parse(text)
+      if (typeof parsed?.attempt_id === 'string' && parsed.attempt_id.trim()) return parsed.attempt_id.trim()
+    } catch {
+      /* ignore */
+    }
+  }
+  return null
+}
+
+function writeTurnMarker(connectionId, { workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined } = {}) {
   if (!connectionId) return null
   const existing = readTurnMarker(connectionId)
   const existingLive = turnIsLive(existing, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
@@ -387,11 +402,20 @@ function writeTurnMarker(connectionId, { workSubject = undefined, pickedUp = und
     : existingLive
       ? Boolean(existing?.pickedUp)
       : false
+  const resolvedAttemptId =
+    workSubjectAttemptId !== undefined
+      ? typeof workSubjectAttemptId === 'string' && workSubjectAttemptId.trim()
+        ? workSubjectAttemptId.trim()
+        : null
+      : existingLive && typeof existing?.workSubjectAttemptId === 'string' && existing.workSubjectAttemptId.trim()
+        ? existing.workSubjectAttemptId.trim()
+        : null
   const next = {
     startedAt,
     ...(existingLive && existing?.held === true ? { held: true } : {}),
     ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
     ...(resolvedPickedUp ? { pickedUp: true } : {}),
+    ...(resolvedAttemptId ? { workSubjectAttemptId: resolvedAttemptId } : {}),
   }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })
@@ -1994,10 +2018,12 @@ async function main() {
       }
       const subject = normalizeWorkSubject(marker?.workSubject)
       // NEVER send an unnamed `report_pickup({ connection_id })` — only open a
-      // source-less attempt when we have an explicit non-command `work_subject`.
+      // source-less attempt when we have an explicit non-command `work_subject`
+      // AND no room command is currently open for this turn (decisions 6459a009 & a2d9f38f).
       if (!subject || subject.kind === 'command') return
+      if (readTurnCommands(connectionId, { dir: CONNECTIONS_DIR }).length > 0) return
       try {
-        await mcpToolsCall({
+        const pickupRes = await mcpToolsCall({
           mcpUrl,
           token,
           name,
@@ -2005,6 +2031,10 @@ async function main() {
           timeoutMs: 10_000,
         })
         lastTurnPickedUpStartedAt = marker?.startedAt ?? null
+        const attemptId = extractPickupAttemptId(pickupRes)
+        if (attemptId) {
+          writeTurnMarker(connectionId, { workSubject: subject, pickedUp: true, workSubjectAttemptId: attemptId })
+        }
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })
       }
@@ -2810,8 +2840,13 @@ async function main() {
       const cmds = deliveredCommands(ingress, persisted.executeMessageIds)
       const cmdMessageId = cmds.at(-1)?.messageId ?? persisted.executeMessageIds.at(-1) ?? null
       const cmdSubject = cmdMessageId ? normalizeWorkSubject({ kind: 'command', id: cmdMessageId }) : null
-      writeTurnMarker(connectionId, { workSubject: cmdSubject, pickedUp: startsTurn && cmds.length > 0 })
-      if (startsTurn) await nameCommandPickups(cmds)
+      // Only update `.turn` and `workSubject` when this command actually starts a turn.
+      // When a previous turn is still live, command pickup is deferred to `mirror-turn.mjs`
+      // so the running turn's `workSubject` is never overwritten prematurely (decision 6459a009).
+      if (startsTurn) {
+        writeTurnMarker(connectionId, { workSubject: cmdSubject, pickedUp: cmds.length > 0 })
+        await nameCommandPickups(cmds)
+      }
       patchState({ last_owner_wake_at: new Date().toISOString() })
       if (persisted.handedOff) {
         // The server retired the question's attempt in the same transaction that opened

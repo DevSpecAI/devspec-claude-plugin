@@ -20,6 +20,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { isNonCommandWakeSubject, normalizeWorkSubject } from './work-subject.mjs'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -47,9 +48,21 @@ const PICKUP_WINDOW_MS = 15_000
 export function turnIdentity({ state, marker, latestCommand }) {
   const sessionId = typeof state?.session_id === 'string' ? state.session_id : null
   if (!sessionId || typeof marker?.startedAt !== 'number') return null
+  const workSubject = normalizeWorkSubject(marker?.workSubject)
+  // Non-command wakes (`server_notice`, `system_notice`, `check_job`, `automation_run`)
+  // bind directly to DevSpecV2's active unexpired source-less working attempt by
+  // omitting both `command_turn_id` and `command_turn_unbound` (item 2145bd84).
+  if (isNonCommandWakeSubject(workSubject)) {
+    return {}
+  }
   const local = state.local_turn
   if (local && typeof local.attempt_id === 'string' && local.session_id === sessionId) {
     return { command_turn_unbound: true, local_turn: true }
+  }
+  // A terminal prompt without a recorded local_turn attempt still binds as a
+  // source-less working attempt when attached.
+  if (workSubject?.kind === 'terminal') {
+    return {}
   }
   if (
     latestCommand &&

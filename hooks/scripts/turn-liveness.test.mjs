@@ -19,10 +19,12 @@ import {
   NO_SIGN_OF_LIFE_MS,
   connectionsDir,
   readTurnActivity,
+  readTurnProgressMarker,
   recordTurnActivity,
   touch,
   turnIsLive,
   turnMarkerFile,
+  turnProgressMarker,
 } from './turn-liveness.mjs'
 import { bondPath } from './terminal-status.mjs'
 
@@ -49,17 +51,23 @@ function openTurn(home, marker) {
 }
 
 describe('turnIsLive — what Claude Code shows decides, not the time since pickup', () => {
-  const startedAt = NOW - HOUR - 1
+  const startedAt = NOW - NO_SIGN_OF_LIFE_MS - 1
 
-  it('a command past its first hour is live while its tool calls keep coming', () => {
+  it('uses a 24-hour last-resort cutoff (decision 6459a009 / ACTIVITY_PROGRESS_STALENESS_HOURS)', () => {
+    assert.equal(NO_SIGN_OF_LIFE_MS, 24 * HOUR)
+    assert.equal(turnIsLive({ startedAt: NOW - 2 * HOUR }, { now: NOW }), true)
+    assert.equal(turnIsLive({ startedAt: NOW - 23 * HOUR }, { now: NOW }), true)
+  })
+
+  it('a command past 24 hours is live while its tool calls keep coming', () => {
     assert.equal(turnIsLive({ startedAt }, { activity: { turn: startedAt, at: NOW - 30_000 }, now: NOW }), true)
   })
 
   it('a held command is live however long Claude waits for its own work', () => {
-    assert.equal(turnIsLive({ startedAt: NOW - 5 * HOUR, held: true }, { now: NOW }), true)
+    assert.equal(turnIsLive({ startedAt: NOW - 48 * HOUR, held: true }, { now: NOW }), true)
   })
 
-  it('a turn whose end was never reported goes once nothing has happened for the backstop', () => {
+  it('a turn whose end was never reported goes once nothing has happened for the 24h backstop', () => {
     assert.equal(turnIsLive({ startedAt }, { now: NOW }), false)
     assert.equal(turnIsLive({ startedAt }, { activity: { turn: startedAt, at: NOW - NO_SIGN_OF_LIFE_MS }, now: NOW }), false)
   })
@@ -78,11 +86,23 @@ describe('turnIsLive — what Claude Code shows decides, not the time since pick
 })
 
 describe('recordTurnActivity — a sign of life never opens or reopens a turn', () => {
-  it("stamps the open turn's activity with the turn it belongs to", () => {
+  it("stamps the open turn's activity with the turn it belongs to and advances progress_marker", () => {
     const home = tempHome()
+    const dir = connectionsDir(home)
     openTurn(home, { startedAt: NOW - HOUR })
-    assert.equal(recordTurnActivity(CONNECTION, { dir: connectionsDir(home), now: NOW }), true)
-    assert.deepEqual(readTurnActivity(CONNECTION, connectionsDir(home)), { turn: NOW - HOUR, at: NOW })
+    const before = readTurnProgressMarker(CONNECTION, { startedAt: NOW - HOUR }, dir)
+    assert.equal(recordTurnActivity(CONNECTION, { dir, now: NOW }), true)
+    assert.deepEqual(readTurnActivity(CONNECTION, dir), { turn: NOW - HOUR, at: NOW, count: 1 })
+    const afterFirst = readTurnProgressMarker(CONNECTION, { startedAt: NOW - HOUR }, dir)
+    assert.notEqual(afterFirst, before)
+    // Even within the same millisecond, count increments so progress_marker strictly advances.
+    assert.equal(recordTurnActivity(CONNECTION, { dir, now: NOW }), true)
+    assert.deepEqual(readTurnActivity(CONNECTION, dir), { turn: NOW - HOUR, at: NOW, count: 2 })
+    const afterSecond = readTurnProgressMarker(CONNECTION, { startedAt: NOW - HOUR }, dir)
+    assert.notEqual(afterSecond, afterFirst)
+    // Owned work changes also advance progress_marker.
+    const withOwned = turnProgressMarker({ marker: { startedAt: NOW - HOUR }, activity: { turn: NOW - HOUR, at: NOW, count: 2 }, ownedLinesCount: 1 })
+    assert.notEqual(withOwned, afterSecond)
   })
 
   it('with no turn open it writes nothing, so a turn that just ended stays ended', () => {
@@ -94,7 +114,7 @@ describe('recordTurnActivity — a sign of life never opens or reopens a turn', 
 
   it('leaves the marker exactly as it was', () => {
     const home = tempHome()
-    const marker = { startedAt: NOW - HOUR, held: true }
+    const marker = { startedAt: NOW - HOUR, held: true, workSubject: { kind: 'check_job', id: CONNECTION } }
     openTurn(home, marker)
     recordTurnActivity(CONNECTION, { dir: connectionsDir(home), now: NOW })
     assert.deepEqual(JSON.parse(fs.readFileSync(turnMarkerFile(CONNECTION, connectionsDir(home)), 'utf8')), marker)
@@ -108,7 +128,7 @@ describe('touch — the PostToolUse hook', () => {
     openTurn(home, { startedAt: NOW - HOUR })
     const input = JSON.stringify({ session_id: CONVERSATION, agent_id: 'a5d2', hook_event_name: 'PostToolUse', tool_name: 'Bash' })
     assert.equal(touch(input, { env: {}, home, now: NOW }), true)
-    assert.deepEqual(readTurnActivity(CONNECTION, connectionsDir(home)), { turn: NOW - HOUR, at: NOW })
+    assert.deepEqual(readTurnActivity(CONNECTION, connectionsDir(home)), { turn: NOW - HOUR, at: NOW, count: 1 })
   })
 
   it('does nothing for a conversation that is not connected', () => {

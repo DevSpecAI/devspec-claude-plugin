@@ -127,6 +127,11 @@
           },
           {
             "type": "command",
+            "command": "[ -n \"${CURSOR_PLUGIN_ROOT:-}\" ] && { printf '{}\\n'; exit 0; }; for f in \"$HOME\"/.devspec/remote-control/connections/*.turn; do if [ -e \"$f\" ]; then command -v node >/dev/null 2>&1 && node \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/mirror-turn.mjs\" post_tool; break; fi; done; exit 0",
+            "timeout": 10
+          },
+          {
+            "type": "command",
             "command": "[ -n \"${CURSOR_PLUGIN_ROOT:-}\" ] && { printf '{}\\n'; exit 0; }; [ -d \"$HOME/.devspec/git-observer\" ] || exit 0; command -v node >/dev/null 2>&1 && node \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/git-observer.mjs\" drain || true",
             "timeout": 30
           }

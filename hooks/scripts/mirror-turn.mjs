@@ -83,7 +83,13 @@ import {
   turnIdentity,
 } from './delegation-trail.mjs'
 import { localTurnScope, localTurnToComplete, startLocalTurn } from './local-turn.mjs'
-import { readTurnActivity, turnActivityPath, turnIsLive } from './turn-liveness.mjs'
+import {
+  readTurnActivity,
+  readTurnProgressMarker,
+  recordTurnActivity,
+  turnActivityPath,
+  turnIsLive,
+} from './turn-liveness.mjs'
 import {
   clearTurnCommands,
   commandsInInbox,
@@ -93,11 +99,13 @@ import {
   recordTurnCommands,
 } from './turn-commands.mjs'
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
+import { extractWakeWorkSubject, normalizeWorkSubject } from './work-subject.mjs'
+import { recordTurnToolEvent, turnEventsPath, updateTurnTrail } from './turn-trail.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
-// `background_launch` is the PostToolUse hook that records a background job a turn
-// started (item beb0e005); everything else is a turn boundary.
-const MODES = new Set(['user_prompt', 'stop', 'stop_failure', 'background_launch', 'subagent_stop'])
+// `background_launch` records a background job a turn started (item beb0e005);
+// `post_tool` streams granular live activity (item 2145bd84); everything else is a turn boundary.
+const MODES = new Set(['user_prompt', 'stop', 'stop_failure', 'background_launch', 'subagent_stop', 'post_tool'])
 const mode = MODES.has(process.argv[2]) ? process.argv[2] : 'stop'
 // Both end the turn; a failed one has no model left to re-arm or wait on its work.
 const endsTurn = mode === 'stop' || mode === 'stop_failure'
@@ -143,25 +151,46 @@ function markerIsLive(connectionId, marker, { dir = CONNECTIONS_DIR, now = Date.
 }
 
 /**
- * Open or keep the turn. `held` records a Stop that kept the command open for its own
+ * Open or keep the turn. `held` records a Stop that kept the turn open for its own
  * background work: the poller treats a held turn as live until the next Stop rewrites
  * or clears the marker (item 9e8dda57), because nothing fires while Claude waits.
+ *
+ * Preserves `startedAt`, `workSubject`, and `pickedUp` when the turn is already live
+ * (including across `held: true` Stops) unless a new explicit value is supplied.
  */
-function writeTurnMarker(connectionId, { held = false } = {}) {
-  if (!connectionId) return
+function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined } = {}) {
+  if (!connectionId) return null
   // A turn that is already live keeps its start. A held turn's start bounds which
   // background jobs belong to it (backgroundHoldDecision), so a wake-up prompt must
   // not move it past jobs that are still running.
   const existing = readTurnMarker(connectionId)
-  const startedAt = markerIsLive(connectionId, existing) ? existing.startedAt : Date.now()
+  const existingLive = markerIsLive(connectionId, existing)
+  const startedAt = existingLive ? existing.startedAt : Date.now()
+  const resolvedSubject = workSubject !== undefined
+    ? (normalizeWorkSubject(workSubject) ?? (existingLive ? normalizeWorkSubject(existing?.workSubject) : null))
+    : existingLive
+      ? normalizeWorkSubject(existing?.workSubject)
+      : null
+  const resolvedPickedUp = pickedUp !== undefined
+    ? Boolean(pickedUp || (existingLive && existing?.pickedUp))
+    : existingLive
+      ? Boolean(existing?.pickedUp)
+      : false
+  const next = {
+    startedAt,
+    ...(held ? { held: true } : {}),
+    ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
+    ...(resolvedPickedUp ? { pickedUp: true } : {}),
+  }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })
-    fs.writeFileSync(turnMarkerPath(connectionId), JSON.stringify(held ? { startedAt, held: true } : { startedAt }), {
+    fs.writeFileSync(turnMarkerPath(connectionId), JSON.stringify(next), {
       mode: 0o600,
     })
   } catch {
     /* non-fatal — the immediate busy heartbeat below still fires */
   }
+  return next
 }
 
 /**
@@ -423,6 +452,7 @@ export async function updateDelegationTrail(state, {
             agent_name: AGENT_NAME,
             phase: 'trail',
             message: text,
+            work_trail: text,
             trail_events: [event],
             ...trail.identity,
           },
@@ -437,8 +467,47 @@ export async function updateDelegationTrail(state, {
 }
 
 /**
- * SubagentStop: a subagent this turn launched has finished. Record its end and bring
- * the delegation group up to date.
+ * PostToolUse (`mirror-turn.mjs post_tool`): record one sanitized tool/domain event
+ * for the open turn and stream a throttled, deduped live trail update to the attached
+ * room (item 2145bd84). Silent and non-blocking always.
+ */
+export async function handlePostTool(raw, {
+  dir = CONNECTIONS_DIR,
+  load = loadState,
+  call = mcpToolsCall,
+  auth: authOption,
+  now = () => Date.now(),
+  throttleMs,
+} = {}) {
+  let input
+  try {
+    input = JSON.parse(raw || '{}')
+  } catch {
+    return { posted: 0 }
+  }
+  const state = load(resolveHookConversationId(raw))
+  if (!state?.connection_id || !state?.session_id) return { posted: 0 }
+  const marker = readTurnMarker(state.connection_id, dir)
+  if (!markerIsLive(state.connection_id, marker, { dir, now: now() })) return { posted: 0 }
+  const entry = recordTurnToolEvent(state.connection_id, marker, input, { dir, now: now() })
+  const auth = authOption === undefined ? await hookAuth(state) : authOption
+  if (!auth) return { posted: 0 }
+  return updateTurnTrail(state, {
+    dir,
+    marker,
+    ownedLines: readOwnedLines(state.connection_id, marker, dir),
+    transcriptPath: parseTranscriptPath(raw),
+    force: Boolean(entry?.highSignal),
+    ...(throttleMs !== undefined ? { throttleMs } : {}),
+    call,
+    auth,
+    now,
+  })
+}
+
+/**
+ * SubagentStop: a subagent this turn launched has finished. Record its end, advance
+ * turn activity/progress_marker, and bring the turn's live Activity trail up to date.
  */
 export async function recordSubagentStop(raw, { load = loadState } = {}) {
   let input
@@ -453,7 +522,22 @@ export async function recordSubagentStop(raw, { load = loadState } = {}) {
   if (!state?.connection_id) return false
   if (subagentStillWaiting(state.connection_id, agentId, parseBackgroundTasks(raw))) return false
   if (!recordOwnedEnd(state.connection_id, agentId)) return false
-  await updateDelegationTrail(state)
+  recordTurnActivity(state.connection_id, { dir: CONNECTIONS_DIR })
+  const marker = readTurnMarker(state.connection_id)
+  if (marker && state.session_id) {
+    const auth = await hookAuth(state)
+    if (auth) {
+      await updateTurnTrail(state, {
+        dir: CONNECTIONS_DIR,
+        marker,
+        ownedLines: readOwnedLines(state.connection_id, marker),
+        transcriptPath: parseTranscriptPath(raw),
+        force: true,
+        call: mcpToolsCall,
+        auth,
+      })
+    }
+  }
   return true
 }
 
@@ -512,6 +596,7 @@ export function clearTurnMarker(connectionId) {
     fs.rmSync(turnMarkerPath(connectionId), { force: true })
     fs.rmSync(ownedWorkPath(connectionId), { force: true })
     fs.rmSync(path.join(CONNECTIONS_DIR, `${connectionId}.turn-trail.json`), { force: true })
+    fs.rmSync(turnEventsPath(connectionId, CONNECTIONS_DIR), { force: true })
     fs.rmSync(turnActivityPath(connectionId, CONNECTIONS_DIR), { force: true })
   } catch {
     /* ignore */
@@ -1190,6 +1275,14 @@ export async function postTurnFailure({ raw, connectionId, call, dir = CONNECTIO
 
 async function main() {
   const raw = readStdin()
+  if (mode === 'post_tool') {
+    try {
+      await handlePostTool(raw)
+    } catch {
+      /* Activity is a view; a tool call never depends on it */
+    }
+    process.exit(0)
+  }
   if (mode === 'background_launch') {
     try {
       recordRequestLaunch(raw)
@@ -1198,7 +1291,24 @@ async function main() {
     }
     try {
       const recorded = recordBackgroundLaunch(raw)
-      if (recorded && DELEGATED_KINDS.has(recorded.launch.kind)) await updateDelegationTrail(recorded.state)
+      if (recorded) {
+        recordTurnActivity(recorded.state.connection_id, { dir: CONNECTIONS_DIR })
+        if (DELEGATED_KINDS.has(recorded.launch.kind) && recorded.state.session_id) {
+          const marker = readTurnMarker(recorded.state.connection_id)
+          const auth = await hookAuth(recorded.state)
+          if (marker && auth) {
+            await updateTurnTrail(recorded.state, {
+              dir: CONNECTIONS_DIR,
+              marker,
+              ownedLines: readOwnedLines(recorded.state.connection_id, marker),
+              transcriptPath: parseTranscriptPath(raw),
+              force: true,
+              call: mcpToolsCall,
+              auth,
+            })
+          }
+        }
+      }
     } catch {
       /* a launch we could not record only means the turn may close early */
     }
@@ -1350,54 +1460,96 @@ async function main() {
       `[devspec-remote] command kept open: ${backgroundHold.length} background job(s) still running\n`,
     )
   }
-  // Delegated work the host no longer lists has ended; the group says so before the
-  // turn's records are cleared (item d2cbd4c6).
+  // Delegated work the host no longer lists has ended; flush any final trail changes
+  // (thinking, tools, domain actions, subagents) before the turn's records are cleared
+  // (items d2cbd4c6, 2145bd84). Never re-sends an unchanged picture (item 8ea07be1).
   const hostList = turnMarker ? parseBackgroundTasks(raw) : null
-  if (turnMarker && Array.isArray(hostList)) {
+  if (turnMarker && sessionId) {
     try {
-      const listed = new Set(hostList.map((task) => task?.id))
-      const lines = readOwnedLines(connectionId, turnMarker)
-      for (const child of delegatedChildren(lines, turnMarker.startedAt)) {
-        if (child.status === 'running' && !stillAlive(child.id, lines, listed)) recordOwnedEnd(connectionId, child.id)
+      if (Array.isArray(hostList)) {
+        const listed = new Set(hostList.map((task) => task?.id))
+        const lines = readOwnedLines(connectionId, turnMarker)
+        for (const child of delegatedChildren(lines, turnMarker.startedAt)) {
+          if (child.status === 'running' && !stillAlive(child.id, lines, listed)) recordOwnedEnd(connectionId, child.id)
+        }
       }
-      await updateDelegationTrail(state, { marker: turnMarker })
+      await updateTurnTrail(state, {
+        dir: CONNECTIONS_DIR,
+        marker: turnMarker,
+        ownedLines: readOwnedLines(connectionId, turnMarker),
+        transcriptPath: parseTranscriptPath(raw),
+        force: true,
+        call: mcpToolsCall,
+        auth: { mcpUrl, token },
+      })
     } catch {
       /* Activity is a view; the turn's end never depends on it */
     }
   }
 
   try {
+    let promptWorkSubject = undefined
+    let promptPickedUp = undefined
+
     // A prompt typed at this terminal opens the owner's own turn, admitted with the
     // connection capability BEFORE the model starts, so every write it makes names
-    // the owner as the person who asked (item 718825fc, local-turn.mjs). Nothing
-    // else does: a room command carries its own requester, a background wake
-    // continues the turn that is already open, and a scheduled firing was asked for
-    // by nobody at this moment.
-    if (fromAPerson && connectionId && sessionId && text && String(text).trim()) {
-      const scope = localTurnScope(state, sessionId)
-      if (scope) {
-        const admitted = await startLocalTurn({
-          scope,
-          previousAttemptId: state.local_turn?.attempt_id ?? null,
-          call: (args) => mcpToolsCall({
+    // the owner as the person who asked (item 718825fc, local-turn.mjs). When
+    // sessionless/unattached, open a source-less terminal attempt explicitly via
+    // `work_subject: { kind: 'terminal' }` (item 2145bd84).
+    if (fromAPerson && connectionId && text && String(text).trim()) {
+      promptWorkSubject = { kind: 'terminal' }
+      if (sessionId) {
+        const scope = localTurnScope(state, sessionId)
+        if (scope) {
+          const admitted = await startLocalTurn({
+            scope,
+            previousAttemptId: state.local_turn?.attempt_id ?? null,
+            call: (args) => mcpToolsCall({
+              mcpUrl,
+              token,
+              connectionCapability: state.connection_capability,
+              name: 'report_pickup',
+              arguments: args,
+            }),
+          })
+          if (admitted) {
+            patchOwnState(connectionId, { local_turn: admitted })
+            promptPickedUp = true
+          }
+        }
+      } else {
+        try {
+          await mcpToolsCall({
             mcpUrl,
             token,
-            connectionCapability: state.connection_capability,
             name: 'report_pickup',
-            arguments: args,
-          }),
-        })
-        if (admitted) patchOwnState(connectionId, { local_turn: admitted })
+            arguments: { connection_id: connectionId, work_subject: { kind: 'terminal' } },
+            timeoutMs: 5_000,
+          })
+          promptPickedUp = true
+        } catch {
+          /* non-fatal — heartbeat_connection below still reports busy + work_subject */
+        }
       }
     }
 
-    // A DevSpec room command Claude Code is handing the model now: start it by name.
-    if (mode === 'user_prompt' && !fromAPerson && connectionId && promptOrigin(raw) === 'task-notification') {
-      await namePromptCommands({
-        connectionId,
-        text,
-        call: (args) => mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: args, timeoutMs: 5_000 }),
-      })
+    // A DevSpec room command or non-command wake Claude Code is handing the model now.
+    if (mode === 'user_prompt' && !fromAPerson && connectionId) {
+      let namedCommands = []
+      if (promptOrigin(raw) === 'task-notification') {
+        namedCommands = await namePromptCommands({
+          connectionId,
+          text,
+          call: (args) => mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: args, timeoutMs: 5_000 }),
+        })
+      }
+      promptWorkSubject = extractWakeWorkSubject(text)
+      if (namedCommands.length > 0) {
+        promptPickedUp = true
+        if (!promptWorkSubject) {
+          promptWorkSubject = normalizeWorkSubject({ kind: 'command', id: namedCommands.at(-1).messageId })
+        }
+      }
     }
 
     // The typed request recorded above, opened on DevSpec before the turn runs, with
@@ -1442,8 +1594,13 @@ async function main() {
     let stopDecisionAction = null
     // What the turn started, read before the turn's end removes the record of it.
     const turnCommands = turnActive ? [] : readTurnCommands(connectionId, { dir: CONNECTIONS_DIR })
-    if (turnActive) writeTurnMarker(connectionId, { held: !!backgroundHold })
-    else clearTurnMarker(connectionId)
+    const activeMarker = turnActive
+      ? writeTurnMarker(connectionId, {
+          held: !!backgroundHold,
+          ...(mode === 'user_prompt' ? { workSubject: promptWorkSubject, pickedUp: promptPickedUp } : {}),
+        })
+      : null
+    if (!turnActive) clearTurnMarker(connectionId)
 
     // Busy heartbeat — one connection-native path (attached or sessionless). The
     // server broadcasts agent_status for the attached session, so no session-keyed
@@ -1456,6 +1613,8 @@ async function main() {
         nowMs: Date.now(),
       })
       if (usage.store !== undefined) patchOwnState(connectionId, { usage_refused_until: usage.store })
+      const effectiveSubject = turnActive ? normalizeWorkSubject(activeMarker?.workSubject) : null
+      const progressMarker = turnActive ? readTurnProgressMarker(connectionId, activeMarker, CONNECTIONS_DIR) : null
       await mcpToolsCall({
         mcpUrl,
         token,
@@ -1465,6 +1624,12 @@ async function main() {
           agent_name: agentName,
           status: 'live',
           busy: turnActive,
+          ...(turnActive
+            ? {
+                ...(effectiveSubject ? { work_subject: effectiveSubject } : {}),
+                ...(progressMarker ? { progress_marker: progressMarker } : {}),
+              }
+            : { work_subject: null }),
           ...usage.args,
         },
       })

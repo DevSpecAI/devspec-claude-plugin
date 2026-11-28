@@ -482,7 +482,6 @@ export async function updateDelegationTrail(state, {
             agent_name: AGENT_NAME,
             phase: 'trail',
             message: text,
-            work_trail: text,
             trail_events: [event],
             ...trail.identity,
           },

@@ -41,13 +41,14 @@ import { bondPath } from './terminal-status.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
 /**
- * How long a running turn may go with no sign of life before its end is taken as
- * unreported. Not a bound on how long work may take: a tool call, a subagent's tool
- * call or a Stop that holds the command each resets it, and a held turn has none.
- * What it bounds is the longest stretch Claude Code spends inside one turn without
- * firing a single hook, which is one model response, well under an hour.
+ * Last-resort cutoff for a running turn with no sign of life before its end is
+ * taken as unreported (decision 6459a009; matches DevSpecV2 server
+ * `ACTIVITY_PROGRESS_STALENESS_HOURS = 24`). Not a bound on how long work may
+ * take: every tool call, subagent tool call, background launch, subagent stop, or
+ * held Stop advances the turn's activity and progress marker, and a held turn
+ * stays live while owned background work runs.
  */
-export const NO_SIGN_OF_LIFE_MS = 60 * 60 * 1000
+export const NO_SIGN_OF_LIFE_MS = 24 * 60 * 60 * 1000
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -80,16 +81,66 @@ export function turnIsLive(marker, { activity = null, now = Date.now() } = {}) {
 export function readTurnActivity(connectionId, dir) {
   try {
     const activity = readPrivateJson(turnActivityPath(connectionId, dir))
-    return typeof activity?.turn === 'number' && typeof activity.at === 'number' ? activity : null
+    if (typeof activity?.turn !== 'number' || typeof activity.at !== 'number') return null
+    return Number.isInteger(activity.count) && activity.count >= 0
+      ? { turn: activity.turn, at: activity.at, count: activity.count }
+      : { turn: activity.turn, at: activity.at }
   } catch {
     return null
   }
 }
 
 /**
+ * Deterministic opaque `progress_marker` for DevSpecV2 keepalive / heartbeat / poll
+ * forward-progress tracking (item 2145bd84). Changes whenever a turn starts, a tool
+ * call or subagent event advances `.turn-activity.json`, owned background work
+ * launches or finishes, or the turn transitions into/out of `held`.
+ */
+export function turnProgressMarker({ marker, activity = null, ownedLinesCount = 0 } = {}) {
+  if (!marker || typeof marker.startedAt !== 'number') return null
+  const turn = marker.startedAt
+  const sameTurn = activity?.turn === turn
+  const actAt = sameTurn && Number.isFinite(activity.at) ? activity.at : 0
+  const actCount = sameTurn && Number.isInteger(activity.count) && activity.count >= 0 ? activity.count : 0
+  const owned = Number.isInteger(ownedLinesCount) && ownedLinesCount >= 0 ? ownedLinesCount : 0
+  return `turn:${turn}:act:${actCount}:${actAt}:owned:${owned}${marker.held === true ? ':held' : ''}`
+}
+
+/** Count owned-work lines belonging to `marker.startedAt` without importing mirror-turn.mjs. */
+function countOwnedLinesForTurn(connectionId, turn, dir) {
+  if (!connectionId || typeof turn !== 'number') return 0
+  let text = ''
+  try {
+    text = fs.readFileSync(path.join(dir, `${connectionId}.turn-owned.jsonl`), 'utf8')
+  } catch {
+    return 0
+  }
+  let count = 0
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const entry = JSON.parse(line)
+      if (entry?.turn === turn && typeof entry.id === 'string') count += 1
+    } catch {
+      /* ignore torn line */
+    }
+  }
+  return count
+}
+
+/** Read and format the current turn's `progress_marker`, or null if no valid marker. */
+export function readTurnProgressMarker(connectionId, marker, dir) {
+  if (!connectionId || !marker || typeof marker.startedAt !== 'number') return null
+  const activity = readTurnActivity(connectionId, dir)
+  const ownedLinesCount = countOwnedLinesForTurn(connectionId, marker.startedAt, dir)
+  return turnProgressMarker({ marker, activity, ownedLinesCount })
+}
+
+/**
  * Record a sign of life for this connection's open turn. Reads the marker, never
  * writes it: with no turn open there is nothing to keep alive, and a turn that just
- * ended stays ended.
+ * ended stays ended. Increments `count` within the same turn so `progress_marker`
+ * advances monotonically even when two hooks finish inside the same millisecond.
  */
 export function recordTurnActivity(connectionId, { dir, now = Date.now() }) {
   if (!SAFE_ID.test(connectionId ?? '')) return false
@@ -100,8 +151,10 @@ export function recordTurnActivity(connectionId, { dir, now = Date.now() }) {
     return false
   }
   if (typeof marker?.startedAt !== 'number') return false
+  const prev = readTurnActivity(connectionId, dir)
+  const nextCount = prev && prev.turn === marker.startedAt ? (prev.count ?? 0) + 1 : 1
   try {
-    writePrivateJson(turnActivityPath(connectionId, dir), { turn: marker.startedAt, at: now })
+    writePrivateJson(turnActivityPath(connectionId, dir), { turn: marker.startedAt, at: now, count: nextCount })
     return true
   } catch {
     return false

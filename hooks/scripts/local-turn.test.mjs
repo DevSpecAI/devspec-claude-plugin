@@ -8,6 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachmentFromPoll, localTurnScope, localTurnToComplete, startLocalTurn } from './local-turn.mjs'
 import { markCommandsAnswered } from './mark-explicit-reply.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
 
 const CONNECTION = '11111111-1111-4111-8111-111111111111'
 const ROOM = '22222222-2222-4222-8222-222222222222'
@@ -84,6 +85,54 @@ describe('startLocalTurn', () => {
     assert.equal(await startLocalTurn({ scope, call: async args => receipt(args, { status: 'foreground_owned' }) }), null)
     assert.equal(await startLocalTurn({ scope, call: async () => { throw new Error('offline') } }), null)
     assert.equal(await startLocalTurn({ scope, call: async args => ({ ...receipt(args, { status: 'working' }), connection_id: OLDER }) }), null)
+  })
+
+  it('forwards the complete last structured refusal to onRefusal when predecessor retry is exhausted or admission is refused (requirement 4e32d1a5)', async () => {
+    const SECOND = '55555555-5555-4555-8555-555555555555'
+    let attempts = 0
+    const seen = []
+    const res = await startLocalTurn({
+      scope,
+      attemptId: OLDER,
+      onRefusal: (r) => seen.push(r),
+      call: async (args) => {
+        attempts += 1
+        return receipt(args, {
+          status: 'predecessor_changed',
+          previous_attempt_id: attempts === 1 ? OLDER : SECOND,
+          detail: `retry-${attempts}`,
+        })
+      },
+    })
+    assert.equal(res, null)
+    assert.equal(attempts, 2)
+    assert.equal(seen.length, 1)
+    assert.deepEqual(seen[0], {
+      connection_id: CONNECTION,
+      attempt_id: OLDER,
+      expected_session_id: ROOM,
+      status: 'predecessor_changed',
+      previous_attempt_id: SECOND,
+      detail: 'retry-2',
+    })
+
+    const deniedSeen = []
+    const denied = { ...receipt({ connection_id: CONNECTION, attempt_id: OLDER, expected_session_id: ROOM }, { status: 'foreground_owned', owner_attempt_id: SECOND }) }
+    assert.equal(await startLocalTurn({ scope, attemptId: OLDER, onRefusal: (r) => deniedSeen.push(r), call: async () => denied }), null)
+    assert.deepEqual(deniedSeen, [denied])
+
+    const thrownSeen = []
+    const mcpDetails = { error: 'Local pickup refused', status: 'foreground_owned', owner_attempt_id: SECOND, retryable: false }
+    assert.equal(
+      await startLocalTurn({
+        scope,
+        attemptId: OLDER,
+        onRefusal: (r) => thrownSeen.push(r),
+        call: async () => { throw new McpToolRefusalError(JSON.stringify(mcpDetails), mcpDetails) },
+      }),
+      null,
+    )
+    assert.deepEqual(thrownSeen, [mcpDetails])
   })
 })
 
@@ -283,5 +332,63 @@ describe('mirror-turn opens and closes the owner terminal turn (item 718825fc)',
     calls = []
     await run('stop', { last_assistant_message: 'Done.' })
     assert.deepEqual(calls.find(call => call.name === 'report_complete').args, { connection_id: CONNECTION, command_turn_unbound: true, reason: 'turn_end' })
+  })
+
+  it('persists and logs the complete predecessor_changed refusal when local pickup retries exhaust (requirement 4e32d1a5)', async () => {
+    const NEWER_PREDECESSOR = '88888888-8888-4888-8888-888888888888'
+    let pickupAttempt = 0
+    const refusalServer = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const rpc = JSON.parse(body)
+        const name = rpc.params?.name
+        const args = rpc.params?.arguments ?? {}
+        let result = { ok: true }
+        if (name === 'report_pickup') {
+          pickupAttempt += 1
+          result = {
+            connection_id: args.connection_id,
+            attempt_id: args.attempt_id,
+            expected_session_id: args.expected_session_id,
+            status: 'predecessor_changed',
+            previous_attempt_id: pickupAttempt === 1 ? OLDER : NEWER_PREDECESSOR,
+            reason: 'concurrent_predecessor',
+          }
+        } else if (name === 'report_request') {
+          result = { outcome: 'committed', request_id: args.request_id, status: 'open', requested_by_user_id: OWNER }
+        }
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } }))
+      })
+    })
+    await new Promise(resolve => refusalServer.listen(0, '127.0.0.1', resolve))
+    const refusalUrl = `http://127.0.0.1:${refusalServer.address().port}/api/mcp`
+    try {
+      seed({ mcp_url: refusalUrl })
+      let stderrText = ''
+      await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [HOOK, 'user_prompt'], {
+          env: { PATH: process.env.PATH, HOME: home, CLAUDE_CODE_SESSION_ID: CONVERSATION },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        child.stderr.on('data', (chunk) => { stderrText += String(chunk) })
+        child.on('error', reject)
+        child.on('exit', resolve)
+        child.stdin.end(JSON.stringify({ session_id: CONVERSATION, prompt: 'test exhausted retry', origin: TYPED }))
+      })
+      assert.equal(pickupAttempt, 2)
+      assert.equal(stored().local_turn ?? null, null)
+      const refusalFile = path.join(connections, `${CONNECTION}.local-turn-refusal.json`)
+      assert.ok(fs.existsSync(refusalFile), 'exhausted local pickup refusal must be persisted')
+      const persisted = JSON.parse(fs.readFileSync(refusalFile, 'utf8'))
+      assert.equal(persisted.refusal.status, 'predecessor_changed')
+      assert.equal(persisted.refusal.previous_attempt_id, NEWER_PREDECESSOR)
+      assert.equal(persisted.refusal.reason, 'concurrent_predecessor')
+      assert.ok(stderrText.includes('predecessor_changed'), 'stderr must surface predecessor_changed status')
+      assert.ok(stderrText.includes(NEWER_PREDECESSOR), 'stderr must surface final previous_attempt_id')
+    } finally {
+      await new Promise(resolve => refusalServer.close(resolve))
+    }
   })
 })

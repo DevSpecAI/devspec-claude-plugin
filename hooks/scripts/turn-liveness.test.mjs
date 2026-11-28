@@ -8,22 +8,27 @@
  * open bubble was sealed empty and the answer arrived later as a separate message.
  */
 import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, describe, it } from 'node:test'
 
 import {
   NO_SIGN_OF_LIFE_MS,
   connectionsDir,
   readTurnActivity,
+  readTurnProgressMarker,
   recordTurnActivity,
   touch,
   turnIsLive,
   turnMarkerFile,
+  turnProgressMarker,
 } from './turn-liveness.mjs'
+import { extractKeepaliveErrorRefusal, ID_WORK_SUBJECT_KINDS } from './work-subject.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
+import { handleKeepaliveResponse, keepaliveRefusalPath } from './devspec-remote-poll.mjs'
 import { bondPath } from './terminal-status.mjs'
 
 const CONNECTION = '11111111-2222-4333-8444-555555555555'
@@ -49,17 +54,83 @@ function openTurn(home, marker) {
 }
 
 describe('turnIsLive — what Claude Code shows decides, not the time since pickup', () => {
-  const startedAt = NOW - HOUR - 1
+  const startedAt = NOW - NO_SIGN_OF_LIFE_MS - 1
 
-  it('a command past its first hour is live while its tool calls keep coming', () => {
+  it('uses a 24-hour last-resort cutoff (decision 6459a009 / ACTIVITY_PROGRESS_STALENESS_HOURS)', () => {
+    assert.equal(NO_SIGN_OF_LIFE_MS, 24 * HOUR)
+    assert.equal(turnIsLive({ startedAt: NOW - 2 * HOUR }, { now: NOW }), true)
+    assert.equal(turnIsLive({ startedAt: NOW - 23 * HOUR }, { now: NOW }), true)
+  })
+
+  it('pins NO_SIGN_OF_LIFE_MS and work_subject kinds against DevSpecV2 server TS and SQL migration (requirement 3c5147a7)', async (t) => {
+    const SERVER_WORK_SUBJECT = 'packages/core/src/connections/work-subject.ts'
+    const SERVER_MIGRATION = 'supabase/migrations/1772_agent_work_subject_and_24h_staleness_bound.sql'
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+    const named = process.env.DEVSPEC_V2_ROOT?.trim()
+    let serverRoot = null
+    if (named) {
+      serverRoot = path.resolve(named)
+      assert.ok(
+        fs.existsSync(path.join(serverRoot, SERVER_WORK_SUBJECT)),
+        `DEVSPEC_V2_ROOT names ${serverRoot}, which has no ${SERVER_WORK_SUBJECT}`,
+      )
+      assert.ok(
+        fs.existsSync(path.join(serverRoot, SERVER_MIGRATION)),
+        `DEVSPEC_V2_ROOT names ${serverRoot}, which has no ${SERVER_MIGRATION}`,
+      )
+    } else {
+      for (let dir = path.dirname(repoRoot); ; dir = path.dirname(dir)) {
+        const candidate = path.join(dir, 'devspecv2')
+        if (
+          fs.existsSync(path.join(candidate, SERVER_WORK_SUBJECT)) &&
+          fs.existsSync(path.join(candidate, SERVER_MIGRATION))
+        ) {
+          serverRoot = candidate
+          break
+        }
+        if (path.dirname(dir) === dir) break
+      }
+      if (!serverRoot) {
+        t.skip('no paired devspecv2 checkout with work-subject staleness contract beside this repo')
+        return
+      }
+    }
+
+    const workSubjectPath = path.join(serverRoot, SERVER_WORK_SUBJECT)
+    const tsx = path.join(serverRoot, 'node_modules/.bin/tsx')
+    let serverContract
+    if (fs.existsSync(tsx)) {
+      const script = `import { ACTIVITY_PROGRESS_STALENESS_HOURS, ACTIVITY_PROGRESS_STALENESS_MS, WORK_SUBJECT_KINDS } from ${JSON.stringify(workSubjectPath)}
+process.stdout.write(JSON.stringify({ ACTIVITY_PROGRESS_STALENESS_HOURS, ACTIVITY_PROGRESS_STALENESS_MS, WORK_SUBJECT_KINDS }))`
+      serverContract = JSON.parse(
+        execFileSync(tsx, ['-e', script], { cwd: serverRoot, encoding: 'utf8' }),
+      )
+    } else {
+      serverContract = await import(pathToFileURL(workSubjectPath).href)
+    }
+
+    const migrationSql = fs.readFileSync(path.join(serverRoot, SERVER_MIGRATION), 'utf8')
+    const sqlMatch = migrationSql.match(
+      /v_stale_before\s+timestamptz\s*:=\s*coalesce\(p_now,\s*now\(\)\)\s*-\s*interval\s*'(\d+)\s+hours'/i,
+    )
+    assert.ok(sqlMatch, 'server migration must define v_stale_before interval in hours')
+    const sqlHours = Number(sqlMatch[1])
+
+    assert.equal(NO_SIGN_OF_LIFE_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_MS)
+    assert.equal(NO_SIGN_OF_LIFE_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_HOURS * HOUR)
+    assert.equal(NO_SIGN_OF_LIFE_MS, sqlHours * HOUR)
+    assert.deepEqual([...ID_WORK_SUBJECT_KINDS, 'terminal'].sort(), [...serverContract.WORK_SUBJECT_KINDS].sort())
+  })
+
+  it('a command past 24 hours is live while its tool calls keep coming', () => {
     assert.equal(turnIsLive({ startedAt }, { activity: { turn: startedAt, at: NOW - 30_000 }, now: NOW }), true)
   })
 
   it('a held command is live however long Claude waits for its own work', () => {
-    assert.equal(turnIsLive({ startedAt: NOW - 5 * HOUR, held: true }, { now: NOW }), true)
+    assert.equal(turnIsLive({ startedAt: NOW - 48 * HOUR, held: true }, { now: NOW }), true)
   })
 
-  it('a turn whose end was never reported goes once nothing has happened for the backstop', () => {
+  it('a turn whose end was never reported goes once nothing has happened for the 24h backstop', () => {
     assert.equal(turnIsLive({ startedAt }, { now: NOW }), false)
     assert.equal(turnIsLive({ startedAt }, { activity: { turn: startedAt, at: NOW - NO_SIGN_OF_LIFE_MS }, now: NOW }), false)
   })
@@ -78,11 +149,23 @@ describe('turnIsLive — what Claude Code shows decides, not the time since pick
 })
 
 describe('recordTurnActivity — a sign of life never opens or reopens a turn', () => {
-  it("stamps the open turn's activity with the turn it belongs to", () => {
+  it("stamps the open turn's activity with the turn it belongs to and advances progress_marker", () => {
     const home = tempHome()
+    const dir = connectionsDir(home)
     openTurn(home, { startedAt: NOW - HOUR })
-    assert.equal(recordTurnActivity(CONNECTION, { dir: connectionsDir(home), now: NOW }), true)
-    assert.deepEqual(readTurnActivity(CONNECTION, connectionsDir(home)), { turn: NOW - HOUR, at: NOW })
+    const before = readTurnProgressMarker(CONNECTION, { startedAt: NOW - HOUR }, dir)
+    assert.equal(recordTurnActivity(CONNECTION, { dir, now: NOW }), true)
+    assert.deepEqual(readTurnActivity(CONNECTION, dir), { turn: NOW - HOUR, at: NOW, count: 1 })
+    const afterFirst = readTurnProgressMarker(CONNECTION, { startedAt: NOW - HOUR }, dir)
+    assert.notEqual(afterFirst, before)
+    // Even within the same millisecond, count increments so progress_marker strictly advances.
+    assert.equal(recordTurnActivity(CONNECTION, { dir, now: NOW }), true)
+    assert.deepEqual(readTurnActivity(CONNECTION, dir), { turn: NOW - HOUR, at: NOW, count: 2 })
+    const afterSecond = readTurnProgressMarker(CONNECTION, { startedAt: NOW - HOUR }, dir)
+    assert.notEqual(afterSecond, afterFirst)
+    // Owned work changes also advance progress_marker.
+    const withOwned = turnProgressMarker({ marker: { startedAt: NOW - HOUR }, activity: { turn: NOW - HOUR, at: NOW, count: 2 }, ownedLinesCount: 1 })
+    assert.notEqual(withOwned, afterSecond)
   })
 
   it('with no turn open it writes nothing, so a turn that just ended stays ended', () => {
@@ -94,7 +177,7 @@ describe('recordTurnActivity — a sign of life never opens or reopens a turn', 
 
   it('leaves the marker exactly as it was', () => {
     const home = tempHome()
-    const marker = { startedAt: NOW - HOUR, held: true }
+    const marker = { startedAt: NOW - HOUR, held: true, workSubject: { kind: 'check_job', id: CONNECTION } }
     openTurn(home, marker)
     recordTurnActivity(CONNECTION, { dir: connectionsDir(home), now: NOW })
     assert.deepEqual(JSON.parse(fs.readFileSync(turnMarkerFile(CONNECTION, connectionsDir(home)), 'utf8')), marker)
@@ -108,7 +191,7 @@ describe('touch — the PostToolUse hook', () => {
     openTurn(home, { startedAt: NOW - HOUR })
     const input = JSON.stringify({ session_id: CONVERSATION, agent_id: 'a5d2', hook_event_name: 'PostToolUse', tool_name: 'Bash' })
     assert.equal(touch(input, { env: {}, home, now: NOW }), true)
-    assert.deepEqual(readTurnActivity(CONNECTION, connectionsDir(home)), { turn: NOW - HOUR, at: NOW })
+    assert.deepEqual(readTurnActivity(CONNECTION, connectionsDir(home)), { turn: NOW - HOUR, at: NOW, count: 1 })
   })
 
   it('does nothing for a conversation that is not connected', () => {
@@ -127,5 +210,52 @@ describe('touch — the PostToolUse hook', () => {
       assert.equal(run.stdout, '')
     }
     assert.equal(readTurnActivity(CONNECTION, connectionsDir(home))?.turn > 0, true)
+  })
+})
+
+describe('handleKeepaliveResponse — preserves structured renewed:false refusals (requirement 4e32d1a5)', () => {
+  it('reads, logs, persists, and returns the full structured non-renewal payload instead of discarding it', () => {
+    const home = tempHome()
+    const dir = connectionsDir(home)
+    const logs = []
+    const seenRefusals = []
+    const serverRefusal = {
+      outcome: 'committed',
+      connection_id: CONNECTION,
+      attempt_id: '99999999-9999-4999-8999-999999999999',
+      phase: 'working',
+      renewed: false,
+      message:
+        'Lease NOT renewed: this attempt continues an answered question or a dismissal, and only that continuation renews it. Keep it alive with report_keepalive carrying the continuation identity and its attempt_id.',
+      guidance: { required_fields: ['attempt_id', 'interaction_event_id'] },
+    }
+    const result = handleKeepaliveResponse(serverRefusal, {
+      connectionId: CONNECTION,
+      dir,
+      verb: 'keepalive',
+      log: (line) => logs.push(line),
+      onRefusal: (refusal) => seenRefusals.push(refusal),
+    })
+    assert.deepEqual(result, { renewed: false, refusal: serverRefusal })
+    assert.deepEqual(seenRefusals, [serverRefusal])
+    assert.equal(logs.length, 1)
+    assert.ok(logs[0].includes('"renewed":false'))
+    assert.ok(logs[0].includes('"attempt_id":"99999999-9999-4999-8999-999999999999"'))
+    assert.ok(logs[0].includes('"required_fields":["attempt_id","interaction_event_id"]'))
+    const stored = JSON.parse(fs.readFileSync(keepaliveRefusalPath(CONNECTION, dir), 'utf8'))
+    assert.deepEqual(stored.refusal, serverRefusal)
+
+    // Subsequent renewed keepalive clears the persisted refusal cleanly.
+    const ok = handleKeepaliveResponse(
+      { outcome: 'committed', connection_id: CONNECTION, attempt_id: serverRefusal.attempt_id, phase: 'working', renewed: true, message: 'Working lease refreshed.' },
+      { connectionId: CONNECTION, dir, verb: 'keepalive', log: (line) => logs.push(line) },
+    )
+    assert.deepEqual(ok, { renewed: true, refusal: null })
+    assert.equal(fs.existsSync(keepaliveRefusalPath(CONNECTION, dir)), false)
+
+    // Thrown McpToolRefusalError stores structured refusal details in err.details
+    const errDetails = { error: 'Keepalive refused', attempt_id: serverRefusal.attempt_id, retryable: false }
+    const mcpErr = new McpToolRefusalError(JSON.stringify(errDetails), errDetails)
+    assert.deepEqual(extractKeepaliveErrorRefusal(mcpErr), errDetails)
   })
 })

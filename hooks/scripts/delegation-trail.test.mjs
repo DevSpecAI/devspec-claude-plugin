@@ -23,6 +23,7 @@ import {
   recordDeliveredPicture,
   turnIdentity,
 } from './delegation-trail.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
 import { recordOwnedEnd, recordOwnedLaunch, stillAlive, subagentStillWaiting, turnMarkerPath, updateDelegationTrail } from './mirror-turn.mjs'
 
 const CONNECTION = '11111111-2222-4333-8444-555555555555'
@@ -286,6 +287,69 @@ describe('updateDelegationTrail — what reaches post_session_message', () => {
     assert.deepEqual(result, { posted: 0 })
     assert.equal(calls.length, 0)
     assert.equal(ensureTrailState(CONNECTION, { dir, turn: startedAt, resolveIdentity: () => null }), null)
+  })
+
+  it('preserves and surfaces full structured refusal details on thrown McpToolRefusalError and skipped deliveries (requirement 4e32d1a5)', async () => {
+    const dir = tempDir()
+    const startedAt = T0 + 300
+    fs.writeFileSync(turnMarkerPath(CONNECTION, dir), JSON.stringify({ startedAt }))
+    fs.writeFileSync(path.join(dir, `${CONNECTION}.inbox.jsonl`), canonicalCommands(T0) + '\n')
+    const state = { connection_id: CONNECTION, session_id: SESSION }
+    const auth = { token: 'dvs_secret_token_value', mcpUrl: 'https://api.devspec.example/api/mcp' }
+    const marker = { startedAt }
+    recordOwnedLaunch(CONNECTION, { id: 'a1', kind: 'subagent', label: 'review' }, { dir, now: startedAt + 1_000 })
+
+    const details = {
+      error: 'Trail update refused',
+      attempt_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      reason: 'attempt_finalized',
+      retryable: false,
+    }
+    const stderrChunks = []
+    const origWrite = process.stderr.write
+    process.stderr.write = (chunk) => {
+      stderrChunks.push(String(chunk))
+      return true
+    }
+    let thrownRes
+    let skippedRes
+    try {
+      thrownRes = await updateDelegationTrail(state, {
+        dir,
+        marker,
+        auth,
+        call: async () => {
+          throw new McpToolRefusalError(JSON.stringify(details), details)
+        },
+      })
+      const skippedPayload = {
+        delivery: {
+          status: 'skipped',
+          reason: 'no_active_attempt',
+          attempt_id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+          retryable: true,
+        },
+      }
+      skippedRes = await updateDelegationTrail(state, {
+        dir,
+        marker,
+        auth,
+        call: async () => skippedPayload,
+      })
+    } finally {
+      process.stderr.write = origWrite
+    }
+
+    assert.equal(thrownRes.posted, 0)
+    assert.deepEqual(thrownRes.refusal, details)
+    assert.equal(skippedRes.posted, 0)
+    assert.equal(skippedRes.refusal?.delivery?.attempt_id, 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff')
+    assert.equal(deliveredPicture(CONNECTION, { dir, turn: startedAt }), null)
+    const stderrText = stderrChunks.join('')
+    assert.ok(stderrText.includes('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'))
+    assert.ok(stderrText.includes('attempt_finalized'))
+    assert.ok(stderrText.includes('no_active_attempt'))
+    assert.ok(!stderrText.includes('dvs_secret_token_value'))
   })
 })
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.60.9 - 2026-11-28
+
+- **Background checks, notices, and automations no longer accidentally pick up a waiting room message.** When Claude started working on a check job, a DevSpec notice, an automation run, or a terminal prompt while a room message was waiting in the queue, the plugin used to send an unnamed pickup that could steal the waiting message and mark it as being worked on before Claude saw it. The plugin now names the exact kind of work Claude is doing (a room message, terminal prompt, notice, check job, or automation run) and never sends an unnamed pickup, so waiting room messages stay waiting until Claude actually picks them up.
+- **Long turns stay alive for up to 24 hours with continuous progress tracking.** Each tool call and background job update now advances Claude's progress marker, the last-resort no-activity cutoff is now 24 hours to match DevSpec, and held turns preserve what Claude is working on across background waits until all owned work finishes.
+- Update the plugin and start a new conversation to pick this up.
+
 ## 0.60.8 - 2026-11-26
 
 - **A message sent while Claude is still catching up on a room no longer waits up to 45 seconds.** When Claude joins or resumes a busy room, it reads the room's earlier messages page by page. A message that arrived during that catch-up used to be forgotten by the next page, so Claude slept until its safety timer before noticing it. Now Claude remembers every nudge from DevSpec until it has actually read the latest messages, and checks again straight after catching up.

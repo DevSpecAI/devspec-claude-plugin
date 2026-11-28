@@ -663,9 +663,9 @@ describe('backgroundHoldDecision — a Stop that only waits on background work k
     assert.equal(backgroundHoldDecision({ marker: null, transcriptPath: '/t.jsonl', now: NOW, readOutstanding: () => [job] }), null)
   })
 
-  it('never holds a turn the poller has already let go (no sign of life for an hour)', () => {
+  it('never holds a turn the poller has already let go (no sign of life for 24 hours)', () => {
     const hold = backgroundHoldDecision({
-      marker: { startedAt: NOW - 60 * 60 * 1000 },
+      marker: { startedAt: NOW - 24 * 60 * 60 * 1000 },
       transcriptPath: '/t.jsonl',
       now: NOW,
       readOutstanding: () => [job],

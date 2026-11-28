@@ -42,13 +42,6 @@ const GIT_BRANCH_RE = /^[a-z0-9._-]+\/[a-z0-9._/-]*…?$/i
  * 2 seconds balances live UI responsiveness against MCP write rate during rapid tool bursts.
  */
 export const TRAIL_THROTTLE_MS = 2_000
-/**
- * Wire payload headroom under DevSpecV2's documented 100 KB `MAX_WORK_TRAIL_CHARS`
- * limit (packages/mcp-server/src/session-message-trail.ts). If a single turn
- * ever exceeds this wire budget, earlier steps are explicitly noted as omitted
- * rather than dropped silently (requirements 3c5147a7 & 91d7b47c).
- */
-const DEVSPEC_WIRE_TRAIL_MAX_BYTES = 96_000
 /** Single-line tool-argument preview bound for Activity rows (visibly marked with `…` when shortened). */
 const MAX_ARGS_CHARS = 300
 /** Short tool-result preview bound for Activity rows (visibly marked with `…` when shortened). */
@@ -648,21 +641,6 @@ function assignStableSeqs(connectionId, turn, entries, delegation, dir) {
   }
 
   events.sort((a, b) => a.seq - b.seq)
-  // Keep every turn event unless the serialized array would exceed DevSpecV2's
-  // documented 100 KB wire cap (`DEVSPEC_WIRE_TRAIL_MAX_BYTES`); if so, drop
-  // oldest entries AND prepend an explicit visible omission notice (3c5147a7).
-  let omitted = 0
-  while (events.length > 1 && Buffer.byteLength(JSON.stringify(events), 'utf8') > DEVSPEC_WIRE_TRAIL_MAX_BYTES) {
-    events.shift()
-    omitted += 1
-  }
-  if (omitted > 0) {
-    events.unshift({
-      seq: 0,
-      kind: 'thinking',
-      text: `… (${omitted} earlier step${omitted === 1 ? '' : 's'} omitted to fit DevSpec 100 KB trail limit)`,
-    })
-  }
   return events
 }
 

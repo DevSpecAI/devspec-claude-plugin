@@ -96,6 +96,9 @@ export async function startLocalTurn({ scope, previousAttemptId = null, call, at
       })
     } catch (err) {
       const errRefusal =
+        (err && typeof err === 'object' && err.details && typeof err.details === 'object' && !Array.isArray(err.details)
+          ? err.details
+          : null) ||
         (err && typeof err === 'object' && err.refusal && typeof err.refusal === 'object' && !Array.isArray(err.refusal)
           ? err.refusal
           : null) ||

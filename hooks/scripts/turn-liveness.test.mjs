@@ -26,7 +26,8 @@ import {
   turnMarkerFile,
   turnProgressMarker,
 } from './turn-liveness.mjs'
-import { ID_WORK_SUBJECT_KINDS } from './work-subject.mjs'
+import { extractKeepaliveErrorRefusal, ID_WORK_SUBJECT_KINDS } from './work-subject.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
 import { handleKeepaliveResponse, keepaliveRefusalPath } from './devspec-remote-poll.mjs'
 import { bondPath } from './terminal-status.mjs'
 
@@ -251,5 +252,10 @@ describe('handleKeepaliveResponse — preserves structured renewed:false refusal
     )
     assert.deepEqual(ok, { renewed: true, refusal: null })
     assert.equal(fs.existsSync(keepaliveRefusalPath(CONNECTION, dir)), false)
+
+    // Thrown McpToolRefusalError stores structured refusal details in err.details
+    const errDetails = { error: 'Keepalive refused', attempt_id: serverRefusal.attempt_id, retryable: false }
+    const mcpErr = new McpToolRefusalError(JSON.stringify(errDetails), errDetails)
+    assert.deepEqual(extractKeepaliveErrorRefusal(mcpErr), errDetails)
   })
 })

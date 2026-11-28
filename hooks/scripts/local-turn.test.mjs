@@ -8,6 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachmentFromPoll, localTurnScope, localTurnToComplete, startLocalTurn } from './local-turn.mjs'
 import { markCommandsAnswered } from './mark-explicit-reply.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
 
 const CONNECTION = '11111111-1111-4111-8111-111111111111'
 const ROOM = '22222222-2222-4222-8222-222222222222'
@@ -119,6 +120,19 @@ describe('startLocalTurn', () => {
     const denied = { ...receipt({ connection_id: CONNECTION, attempt_id: OLDER, expected_session_id: ROOM }, { status: 'foreground_owned', owner_attempt_id: SECOND }) }
     assert.equal(await startLocalTurn({ scope, attemptId: OLDER, onRefusal: (r) => deniedSeen.push(r), call: async () => denied }), null)
     assert.deepEqual(deniedSeen, [denied])
+
+    const thrownSeen = []
+    const mcpDetails = { error: 'Local pickup refused', status: 'foreground_owned', owner_attempt_id: SECOND, retryable: false }
+    assert.equal(
+      await startLocalTurn({
+        scope,
+        attemptId: OLDER,
+        onRefusal: (r) => thrownSeen.push(r),
+        call: async () => { throw new McpToolRefusalError(JSON.stringify(mcpDetails), mcpDetails) },
+      }),
+      null,
+    )
+    assert.deepEqual(thrownSeen, [mcpDetails])
   })
 })
 

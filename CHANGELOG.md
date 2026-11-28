@@ -3,7 +3,6 @@
 ## 0.60.9 - 2026-11-28
 
 - **Background checks, notices, and automations no longer accidentally pick up a waiting room message.** When Claude started working on a check job, a DevSpec notice, an automation run, or a terminal prompt while a room message was waiting in the queue, the plugin used to send an unnamed pickup that could steal the waiting message and mark it as being worked on before Claude saw it. The plugin now names the exact kind of work Claude is doing (a room message, terminal prompt, notice, check job, or automation run) and never sends an unnamed pickup, so waiting room messages stay waiting until Claude actually picks them up.
-- **Live activity now streams across every kind of turn, not just subagents.** While Claude is working in an attached room — whether on a room message, a terminal prompt, a DevSpec notice, a check job, or an automation run — Claude now streams structured activity updates covering tool calls, DevSpec project actions, reasoning notes, and delegated subagents, so Significant activity and Technical details stay up to date as work happens.
 - **Long turns stay alive for up to 24 hours with continuous progress tracking.** Each tool call and background job update now advances Claude's progress marker, the last-resort no-activity cutoff is now 24 hours to match DevSpec, and held turns preserve what Claude is working on across background waits until all owned work finishes.
 - Update the plugin and start a new conversation to pick this up.
 

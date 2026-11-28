@@ -100,12 +100,11 @@ import {
 } from './turn-commands.mjs'
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
 import { extractWakeWorkSubject, normalizeWorkSubject } from './work-subject.mjs'
-import { recordTurnToolEvent, turnEventsPath, updateTurnTrail } from './turn-trail.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
 // `background_launch` records a background job a turn started (item beb0e005);
-// `post_tool` streams granular live activity (item 2145bd84); everything else is a turn boundary.
-const MODES = new Set(['user_prompt', 'stop', 'stop_failure', 'background_launch', 'subagent_stop', 'post_tool'])
+// everything else is a turn boundary.
+const MODES = new Set(['user_prompt', 'stop', 'stop_failure', 'background_launch', 'subagent_stop'])
 const mode = MODES.has(process.argv[2]) ? process.argv[2] : 'stop'
 // Both end the turn; a failed one has no model left to re-arm or wait on its work.
 const endsTurn = mode === 'stop' || mode === 'stop_failure'
@@ -491,47 +490,8 @@ export async function updateDelegationTrail(state, {
 }
 
 /**
- * PostToolUse (`mirror-turn.mjs post_tool`): record one sanitized tool/domain event
- * for the open turn and stream a throttled, deduped live trail update to the attached
- * room (item 2145bd84). Silent and non-blocking always.
- */
-export async function handlePostTool(raw, {
-  dir = CONNECTIONS_DIR,
-  load = loadState,
-  call = mcpToolsCall,
-  auth: authOption,
-  now = () => Date.now(),
-  throttleMs,
-} = {}) {
-  let input
-  try {
-    input = JSON.parse(raw || '{}')
-  } catch {
-    return { posted: 0 }
-  }
-  const state = load(resolveHookConversationId(raw))
-  if (!state?.connection_id || !state?.session_id) return { posted: 0 }
-  const marker = readTurnMarker(state.connection_id, dir)
-  if (!markerIsLive(state.connection_id, marker, { dir, now: now() })) return { posted: 0 }
-  const entry = recordTurnToolEvent(state.connection_id, marker, input, { dir, now: now() })
-  const auth = authOption === undefined ? await hookAuth(state) : authOption
-  if (!auth) return { posted: 0 }
-  return updateTurnTrail(state, {
-    dir,
-    marker,
-    ownedLines: readOwnedLines(state.connection_id, marker, dir),
-    transcriptPath: parseTranscriptPath(raw),
-    force: Boolean(entry?.highSignal),
-    ...(throttleMs !== undefined ? { throttleMs } : {}),
-    call,
-    auth,
-    now,
-  })
-}
-
-/**
  * SubagentStop: a subagent this turn launched has finished. Record its end, advance
- * turn activity/progress_marker, and bring the turn's live Activity trail up to date.
+ * turn activity/progress_marker, and bring the turn's subagent Activity group up to date.
  */
 export async function recordSubagentStop(raw, { load = loadState } = {}) {
   let input
@@ -551,12 +511,10 @@ export async function recordSubagentStop(raw, { load = loadState } = {}) {
   if (marker && state.session_id) {
     const auth = await hookAuth(state)
     if (auth) {
-      await updateTurnTrail(state, {
+      await updateDelegationTrail(state, {
         dir: CONNECTIONS_DIR,
         marker,
         ownedLines: readOwnedLines(state.connection_id, marker),
-        transcriptPath: parseTranscriptPath(raw),
-        force: true,
         call: mcpToolsCall,
         auth,
       })
@@ -620,7 +578,6 @@ export function clearTurnMarker(connectionId) {
     fs.rmSync(turnMarkerPath(connectionId), { force: true })
     fs.rmSync(ownedWorkPath(connectionId), { force: true })
     fs.rmSync(path.join(CONNECTIONS_DIR, `${connectionId}.turn-trail.json`), { force: true })
-    fs.rmSync(turnEventsPath(connectionId, CONNECTIONS_DIR), { force: true })
     fs.rmSync(turnActivityPath(connectionId, CONNECTIONS_DIR), { force: true })
   } catch {
     /* ignore */
@@ -1299,14 +1256,6 @@ export async function postTurnFailure({ raw, connectionId, call, dir = CONNECTIO
 
 async function main() {
   const raw = readStdin()
-  if (mode === 'post_tool') {
-    try {
-      await handlePostTool(raw)
-    } catch {
-      /* Activity is a view; a tool call never depends on it */
-    }
-    process.exit(0)
-  }
   if (mode === 'background_launch') {
     try {
       recordRequestLaunch(raw)
@@ -1321,12 +1270,10 @@ async function main() {
           const marker = readTurnMarker(recorded.state.connection_id)
           const auth = await hookAuth(recorded.state)
           if (marker && auth) {
-            await updateTurnTrail(recorded.state, {
+            await updateDelegationTrail(recorded.state, {
               dir: CONNECTIONS_DIR,
               marker,
               ownedLines: readOwnedLines(recorded.state.connection_id, marker),
-              transcriptPath: parseTranscriptPath(raw),
-              force: true,
               call: mcpToolsCall,
               auth,
             })
@@ -1484,9 +1431,9 @@ async function main() {
       `[devspec-remote] command kept open: ${backgroundHold.length} background job(s) still running\n`,
     )
   }
-  // Delegated work the host no longer lists has ended; flush any final trail changes
-  // (thinking, tools, domain actions, subagents) before the turn's records are cleared
-  // (items d2cbd4c6, 2145bd84). Never re-sends an unchanged picture (item 8ea07be1).
+  // Delegated work the host no longer lists has ended; bring the subagent group
+  // up to date before the turn's records are cleared (item d2cbd4c6). Never
+  // re-sends an unchanged picture (item 8ea07be1).
   const hostList = turnMarker ? parseBackgroundTasks(raw) : null
   if (turnMarker && sessionId) {
     try {
@@ -1497,12 +1444,10 @@ async function main() {
           if (child.status === 'running' && !stillAlive(child.id, lines, listed)) recordOwnedEnd(connectionId, child.id)
         }
       }
-      await updateTurnTrail(state, {
+      await updateDelegationTrail(state, {
         dir: CONNECTIONS_DIR,
         marker: turnMarker,
         ownedLines: readOwnedLines(connectionId, turnMarker),
-        transcriptPath: parseTranscriptPath(raw),
-        force: true,
         call: mcpToolsCall,
         auth: { mcpUrl, token },
       })

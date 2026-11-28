@@ -149,23 +149,26 @@ export async function readConnectionView({ home, conversationId, readText, sha25
  * The line itself, or undefined for none. Claude Code leads a plugin's line with
  * the plugin's name, so it shows as:
  *
- *   devspec: Cosmic Raven · DevSpec · “Fix the login redirect” · working on c6dcb524
+ *   devspec: Cosmic Raven · Ruling on conflict check · DevSpec · “Fix the login redirect”
+ *   devspec: Cosmic Raven · Implementing “Fix the login redirect” · DevSpec
  *   devspec: Cosmic Raven · ended from DevSpec
  *
- * `work` is the item ids this conversation holds claimed, oldest first.
+ * `activity` is the label for the DevSpec work under way (terminal-activity.mjs
+ * `activityLabel`), or empty for none. It comes straight after the name: Claude
+ * Code cuts the line at the terminal's width, and a long room title at the end
+ * would otherwise push out the one part that says what the agent is doing
+ * (measured at 80 columns, 2026-11-28).
  */
-export function formatStatusLine(view, work = []) {
+export function formatStatusLine(view, activity = null) {
   if (!view) return undefined
   const name = view.codename || 'connected'
   if (view.state === 'ended_from_devspec') return `${name} · ended from DevSpec`
   if (view.state === 'disconnected') return `${name} · disconnected`
   const parts = [name]
+  const label = cleanLabel(typeof activity === 'string' ? activity : '')
+  if (label) parts.push(label)
   if (view.projectName) parts.push(view.projectName)
   if (view.sessionId) parts.push(view.sessionTitle ? `“${view.sessionTitle}”` : 'untitled session')
-  if (work.length > 0) {
-    const latest = work[work.length - 1]
-    parts.push(`working on ${shortCode(latest)}${work.length > 1 ? ` +${work.length - 1}` : ''}`)
-  }
   return parts.join(' · ')
 }
 

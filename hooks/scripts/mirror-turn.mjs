@@ -99,7 +99,11 @@ import {
   recordTurnCommands,
 } from './turn-commands.mjs'
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
-import { extractWakeWorkSubject, normalizeWorkSubject } from './work-subject.mjs'
+import {
+  extractWakeWorkSubject,
+  normalizeWorkSubject,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+} from './work-subject.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
 // `background_launch` records a background job a turn started (item beb0e005);
@@ -1494,7 +1498,7 @@ async function main() {
             token,
             name: 'report_pickup',
             arguments: { connection_id: connectionId, work_subject: { kind: 'terminal' } },
-            timeoutMs: 5_000,
+            timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
           })
           promptPickedUp = true
           promptWorkSubjectAttemptId = extractPickupAttemptId(pickupRes) || undefined
@@ -1511,7 +1515,7 @@ async function main() {
         namedCommands = await namePromptCommands({
           connectionId,
           text,
-          call: (args) => mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: args, timeoutMs: 5_000 }),
+          call: (args) => mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS }),
         })
       }
       promptWorkSubject = extractWakeWorkSubject(text)

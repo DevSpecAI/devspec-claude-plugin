@@ -14,6 +14,18 @@
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/**
+ * Shared HTTP request timeout for mechanical turn-activity lifecycle calls
+ * (`report_pickup`, `report_keepalive`, `report_complete`) across both
+ * `devspec-remote-poll.mjs` and `mirror-turn.mjs` (decision 91d7b47c /
+ * requirement 3c5147a7).
+ * Logical justification: 10 seconds matches the existing `report_complete` and
+ * `report_keepalive` MCP request budget in `devspec-remote-poll.mjs`, giving
+ * brief network jitter time to settle while staying well inside the 25-second
+ * poll cadence and hook timeouts.
+ */
+export const TURN_ACTIVITY_REQUEST_TIMEOUT_MS = 10_000
+
 export const ID_WORK_SUBJECT_KINDS = new Set([
   'server_notice',
   'system_notice',

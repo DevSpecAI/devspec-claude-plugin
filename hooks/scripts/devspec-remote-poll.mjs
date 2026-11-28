@@ -98,7 +98,12 @@ import { attachmentFromPoll } from './local-turn.mjs'
 import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liveness.mjs'
 import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
-import { isNonCommandWorkSubject, normalizeWorkSubject, workSubjectKey } from './work-subject.mjs'
+import {
+  isNonCommandWorkSubject,
+  normalizeWorkSubject,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+  workSubjectKey,
+} from './work-subject.mjs'
 import {
   commandHandoffDecision,
   commandHandoffKey,
@@ -2028,7 +2033,7 @@ async function main() {
           token,
           name,
           arguments: { connection_id: connectionId, work_subject: subject },
-          timeoutMs: 10_000,
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
         lastTurnPickedUpStartedAt = marker?.startedAt ?? null
         const attemptId = extractPickupAttemptId(pickupRes)
@@ -2048,7 +2053,7 @@ async function main() {
         ...(subject ? { work_subject: subject } : {}),
       }
       try {
-        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: 10_000 })
+        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })
       }
@@ -2061,7 +2066,7 @@ async function main() {
     const calls = completionArguments({ connectionId, commands: startedThisTurn, reason: 'turn_marker_cleared' })
     for (const args of calls) {
       try {
-        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: 10_000 })
+        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })
       }
@@ -2080,7 +2085,7 @@ async function main() {
     turnStartNamed = true
     for (const command of commands) {
       try {
-        await mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: pickupArguments(connectionId, command), timeoutMs: 10_000 })
+        await mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: pickupArguments(connectionId, command), timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
       } catch (e) {
         process.stderr.write(`devspec-remote-poll: report_pickup for message ${command.messageId} failed: ${e.message}\n`)
       }
@@ -2137,7 +2142,7 @@ async function main() {
           ...(progressMarker ? { progress_marker: progressMarker } : {}),
           ...continuationIdentity(held),
         },
-        timeoutMs: 10_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(

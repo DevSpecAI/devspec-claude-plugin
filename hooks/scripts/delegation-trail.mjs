@@ -186,30 +186,6 @@ export function delegationEvent(children, { seq }) {
   return event
 }
 
-/**
- * The plain-text companion every trail post must carry: one line per launch and end,
- * in the order they happened. The server folds successive trail texts by prefix, so
- * it only ever grows; the panel shows it only when no structured events render.
- */
-export function delegationText(lines, turn) {
-  const labels = new Map()
-  const out = []
-  for (const entry of lines) {
-    if (!entry || entry.turn !== turn || typeof entry.id !== 'string') continue
-    if (typeof entry.ended !== 'string') {
-      if (!DELEGATED_KINDS.has(entry.kind) || labels.has(entry.id)) continue
-      const name = label(entry.label || 'subagent', 120)
-      labels.set(entry.id, { name, at: Date.parse(entry.at) })
-      out.push(`- Started ${name}${entry.model ? ` (${label(entry.model, 160)})` : ''}`)
-    } else if (labels.has(entry.id)) {
-      const { name, at } = labels.get(entry.id)
-      const seconds = Math.round((Date.parse(entry.ended) - at) / 1000)
-      out.push(`- ${name} ${entry.status === 'failed' ? 'failed' : 'finished'}${Number.isFinite(seconds) && seconds >= 0 ? ` after ${seconds}s` : ''}`)
-    }
-  }
-  return out.length ? ['Delegated work', ...out].join('\n') : ''
-}
-
 /* ------------------------------------------------------------------ *
  * Per-turn trail state and the single-flight poster                    *
  * ------------------------------------------------------------------ */

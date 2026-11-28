@@ -33,17 +33,10 @@
  * claim this conversation still holds.
  */
 
+import { turnIsLive } from './turn-liveness-rule.mjs'
 import { normalizeWorkSubject } from './work-subject.mjs'
 
-/** turn-liveness.mjs `NO_SIGN_OF_LIFE_MS`, copied because that module reads files
- * with Node; terminal-activity.test.mjs keeps the two equal. */
-export const NO_SIGN_OF_LIFE_MS = 24 * 60 * 60 * 1000
-
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/** How many wake details and finished ids the module remembers. Older ones belong to
- * long-finished turns: a detail is only ever looked up for the turn under way. */
-export const MEMORY_LIMIT = 64
 
 const REMOTE_DIR = '.devspec/remote-control'
 
@@ -78,21 +71,17 @@ function lowerId(value) {
 }
 
 /**
- * The turn under way for this connection, or null when none is. Mirrors
- * turn-liveness.mjs `turnIsLive`: a held turn is live, otherwise the turn is live
- * until it has shown no sign of life for the same last-resort window.
+ * The turn under way for this connection, or null when none is, by the plugin's one
+ * liveness rule (turn-liveness-rule.mjs `turnIsLive`, the same function the poller
+ * and the prompt hook apply).
  */
 export async function readTurnView({ home, connectionId, readText, now = Date.now() }) {
   if (typeof home !== 'string' || !home || !lowerId(connectionId)) return null
   const marker = parseJson(await readText(turnMarkerPath(home, connectionId)))
   if (!marker || typeof marker.startedAt !== 'number' || !Number.isFinite(marker.startedAt)) return null
-  const held = marker.held === true
-  if (!held) {
-    const activity = parseJson(await readText(turnActivityFilePath(home, connectionId)))
-    const seen = activity?.turn === marker.startedAt && Number.isFinite(activity?.at) ? activity.at : marker.startedAt
-    if (now - Math.max(marker.startedAt, seen) >= NO_SIGN_OF_LIFE_MS) return null
-  }
-  return { startedAt: marker.startedAt, held, subject: normalizeWorkSubject(marker.workSubject) }
+  const activity = marker.held === true ? null : parseJson(await readText(turnActivityFilePath(home, connectionId)))
+  if (!turnIsLive(marker, { activity, now })) return null
+  return { startedAt: marker.startedAt, held: marker.held === true, subject: normalizeWorkSubject(marker.workSubject) }
 }
 
 function matchString(line, key) {
@@ -171,7 +160,31 @@ function remember(list, entry, keyOf) {
   const key = keyOf(entry)
   const next = list.filter((item) => keyOf(item) !== key)
   next.push(entry)
-  return next.length > MEMORY_LIMIT ? next.slice(next.length - MEMORY_LIMIT) : next
+  return next
+}
+
+/**
+ * Forget what can no longer change a label. A label only ever reads what was seen
+ * during the turn under way, the details of the subject that woke it, and the
+ * titles of tasks still claimed; anything else belongs to a finished turn. So the
+ * tracker holds the work of one turn at most, with no count to choose: called on
+ * each repaint while a turn is under way. Nothing is dropped between turns, because
+ * the wake that starts the next turn is seen a moment before its marker is written.
+ */
+export function pruneTracker(tracker, { turn, work = [] }) {
+  if (!turn) return tracker
+  const since = turn.startedAt
+  const subjectId = turn.subject && turn.subject.id ? turn.subject.id.toLowerCase() : null
+  const claimed = new Set((Array.isArray(work) ? work : []).map((id) => String(id).toLowerCase()))
+  const current = (entry) => entry.at >= since
+  return {
+    details: tracker.details.filter((d) => current(d) || d.id === subjectId),
+    checks: tracker.checks.filter(current),
+    runs: tracker.runs.filter(current),
+    notices: tracker.notices.filter(current),
+    ended: tracker.ended.filter(current),
+    titles: tracker.titles.filter((t) => claimed.has(t.id)),
+  }
 }
 
 const byKindId = (entry) => `${entry.kind}:${entry.id}`
@@ -351,7 +364,9 @@ function taskLabel(work, tracker) {
   const latest = work[work.length - 1]
   const title = tracker.titles.find((t) => t.id === latest)?.title || ''
   const more = work.length > 1 ? ` +${work.length - 1}` : ''
-  return title ? `Implementing “${title}”${more}` : `Implementing ${String(latest).slice(0, 8)}${more}`
+  // Without the title DevSpec gave, the line says what kind of work it is rather
+  // than showing the task's id.
+  return title ? `Implementing “${title}”${more}` : `Implementing a task${more}`
 }
 
 /**

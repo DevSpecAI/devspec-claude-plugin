@@ -44,6 +44,7 @@ import {
   emptyTracker,
   observeToolCall,
   observeWake,
+  pruneTracker,
   readTurnView,
 } from './scripts/terminal-activity.mjs'
 
@@ -94,6 +95,8 @@ export const register: Register = (on) => {
         ? await readTurnView({ home, connectionId: view.connectionId, readText }).catch(() => null)
         : null
       lastTurn = turn
+      // Only the turn under way can change the label, so earlier turns' entries go.
+      tracker = pruneTracker(tracker, { turn, work })
       const line = lineFor(view, turn)
       if (line !== lastLine) {
         lastLine = line

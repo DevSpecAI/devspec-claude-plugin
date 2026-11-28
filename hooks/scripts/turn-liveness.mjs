@@ -40,15 +40,9 @@ import { readPrivateJson, writePrivateJson } from './private-state.mjs'
 import { bondPath } from './terminal-status.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
-/**
- * Last-resort cutoff for a running turn with no sign of life before its end is
- * taken as unreported (decision 6459a009; matches DevSpecV2 server
- * `ACTIVITY_PROGRESS_STALENESS_HOURS = 24`). Not a bound on how long work may
- * take: every tool call, subagent tool call, background launch, subagent stop, or
- * held Stop advances the turn's activity and progress marker, and a held turn
- * stays live while owned background work runs.
- */
-export const NO_SIGN_OF_LIFE_MS = 24 * 60 * 60 * 1000
+// The rule itself, and its window, live in turn-liveness-rule.mjs so the status
+// line applies the same definition (item abbf38d1).
+export { NO_SIGN_OF_LIFE_MS, lastSignOfLife, turnIsLive } from './turn-liveness-rule.mjs'
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -62,20 +56,6 @@ export function turnMarkerFile(connectionId, dir) {
 
 export function turnActivityPath(connectionId, dir) {
   return path.join(dir, `${connectionId}.turn-activity.json`)
-}
-
-/** The newest sign of life for `marker`'s turn: its start, or later activity of that same turn. */
-export function lastSignOfLife(marker, activity) {
-  const started = marker.startedAt
-  const seen = activity?.turn === started && Number.isFinite(activity.at) ? activity.at : started
-  return Math.max(started, seen)
-}
-
-/** Whether the turn `marker` describes is still live (see the file header). */
-export function turnIsLive(marker, { activity = null, now = Date.now() } = {}) {
-  if (!marker || typeof marker.startedAt !== 'number') return false
-  if (marker.held === true) return true
-  return now - lastSignOfLife(marker, activity) < NO_SIGN_OF_LIFE_MS
 }
 
 export function readTurnActivity(connectionId, dir) {

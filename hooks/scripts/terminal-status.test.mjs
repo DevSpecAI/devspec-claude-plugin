@@ -149,8 +149,8 @@ test('claimed work shows by its title and clears when the work is recorded', asy
   const tracker = observeToolCall(emptyTracker(), claim, 1)
   // Between turns the claim is still this conversation's work.
   assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker, work })), 'Cosmic Raven · working on “Fix the login redirect” · DevSpec')
-  // Without a title DevSpec gave, the short code stands in.
-  assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker: emptyTracker(), work })), 'Cosmic Raven · working on c6dcb524 · DevSpec')
+  // Without a title DevSpec gave, it reads as a task, never as the task's id.
+  assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker: emptyTracker(), work })), 'Cosmic Raven · working on a task · DevSpec')
 
   work = applyWorkChange(work, workChange({
     tool: 'mcp__devspec__record_implementation',

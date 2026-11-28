@@ -10,19 +10,25 @@ import os from 'node:os'
 import path from 'node:path'
 
 import {
-  NO_SIGN_OF_LIFE_MS,
   activityLabel,
   checkJobLabel,
   emptyTracker,
   noticeLabel,
   observeToolCall,
   observeWake,
+  pruneTracker,
   readTurnView,
   turnActivityFilePath,
   turnMarkerPath,
   wakeDetails,
 } from './terminal-activity.mjs'
-import { NO_SIGN_OF_LIFE_MS as LIVENESS_NO_SIGN_OF_LIFE_MS, recordTurnActivity, turnActivityPath } from './turn-liveness.mjs'
+import {
+  NO_SIGN_OF_LIFE_MS,
+  recordTurnActivity,
+  turnActivityPath,
+  turnIsLive as livenessTurnIsLive,
+} from './turn-liveness.mjs'
+import { turnIsLive as ruleTurnIsLive } from './turn-liveness-rule.mjs'
 import { turnMarkerPath as mirrorTurnMarkerPath } from './mirror-turn.mjs'
 import { extractWakeWorkSubject } from './work-subject.mjs'
 
@@ -65,12 +71,13 @@ function home() {
 }
 const readText = (file) => fs.promises.readFile(file, 'utf8').catch(() => null)
 
-test('the files it reads are the ones the plugin writes, and the last-resort window is the same', () => {
+test('the files it reads are the ones the plugin writes, and liveness is the plugin\'s one rule', () => {
   const h = home()
   const dir = path.join(h, '.devspec', 'remote-control', 'connections')
   assert.equal(turnMarkerPath(h, CONNECTION_ID), mirrorTurnMarkerPath(CONNECTION_ID, dir))
   assert.equal(turnActivityFilePath(h, CONNECTION_ID), turnActivityPath(CONNECTION_ID, dir))
-  assert.equal(NO_SIGN_OF_LIFE_MS, LIVENESS_NO_SIGN_OF_LIFE_MS)
+  // Not a copy: the poller's turnIsLive and the status line's are the same function.
+  assert.equal(livenessTurnIsLive, ruleTurnIsLive)
 })
 
 test('a turn is under way while its marker is live; a held turn stays live', async () => {
@@ -153,7 +160,8 @@ test('room replies, terminal prompts, claimed tasks and automations are told apa
 
   const withTask = claimTask(emptyTracker())
   assert.equal(activityLabel({ turn: turn('command', MESSAGE_ID), tracker: withTask, work: [TASK_ID] }), 'Implementing “Fix the login redirect”')
-  assert.equal(activityLabel({ turn: turn('terminal'), tracker: withTask, work: [TASK_ID, CHECK_ID] }), 'Implementing ' + CHECK_ID.slice(0, 8) + ' +1')
+  // A task DevSpec gave no title for reads as a task, never as its id.
+  assert.equal(activityLabel({ turn: turn('terminal'), tracker: withTask, work: [TASK_ID, CHECK_ID] }), 'Implementing a task +1')
 
   const wake = JSON.stringify({ type: 'automation_run', dispatch: { run_id: RUN_ID, automation_name: 'Nightly dependency sweep' } })
   let tracker = observeWake(emptyTracker(), wake, T0 - 5)
@@ -245,4 +253,25 @@ test('titles and names are drawn as one line of text', () => {
     T0,
   )
   assert.equal(activityLabel({ turn: turn('terminal'), tracker, work: [TASK_ID] }), 'Implementing “Fix the [2J login”')
+})
+
+test('the tracker keeps only what the turn under way can use', () => {
+  let tracker = observeToolCall(emptyTracker(), call('claim_check_job', { check_job_id: OLD_CHECK_ID }, { check_job_id: OLD_CHECK_ID, check_kind: 'duplicate' }), T0 - 1_000)
+  tracker = observeWake(tracker, JSON.stringify({ type: 'system_notice', kind: 'server_notice', notice_id: NOTICE_ID, topic: 'deploy_failed' }), T0 - 900)
+  tracker = claimTask(tracker, T0 - 800)
+  // The wake that starts this turn is seen a moment before its marker is written.
+  tracker = observeWake(tracker, JSON.stringify({ type: 'check_job', check_job_id: CHECK_ID, check_kind: 'staleness' }), T0 - 5)
+  const now = turn('check_job', CHECK_ID, { startedAt: T0 })
+
+  const kept = pruneTracker(tracker, { turn: now, work: [TASK_ID] })
+  assert.deepEqual(kept.checks, [])
+  assert.deepEqual(kept.notices, [])
+  assert.deepEqual(kept.details.map((d) => d.id), [CHECK_ID])
+  assert.deepEqual(kept.titles.map((t) => t.id), [TASK_ID])
+  // Pruning never changes the label.
+  assert.equal(activityLabel({ turn: now, tracker: kept, work: [TASK_ID] }), activityLabel({ turn: now, tracker, work: [TASK_ID] }))
+  assert.equal(activityLabel({ turn: now, tracker: kept, work: [TASK_ID] }), 'Ruling on out-of-date check')
+  // A released task's title goes with it; nothing is dropped between turns.
+  assert.deepEqual(pruneTracker(tracker, { turn: now, work: [] }).titles, [])
+  assert.equal(pruneTracker(tracker, { turn: null, work: [] }), tracker)
 })

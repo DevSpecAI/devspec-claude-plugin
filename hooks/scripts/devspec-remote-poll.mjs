@@ -99,8 +99,11 @@ import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liv
 import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
 import {
+  extractKeepaliveErrorRefusal,
+  formatKeepaliveRefusal,
   isNonCommandWorkSubject,
   normalizeWorkSubject,
+  parseKeepaliveRefusal,
   TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   workSubjectKey,
 } from './work-subject.mjs'
@@ -1413,6 +1416,56 @@ const ACTIVITY_VERB_TOOL = {
   complete: 'report_complete',
 }
 
+export function keepaliveRefusalPath(connectionId, dir = CONNECTIONS_DIR) {
+  return path.join(dir, `${connectionId}.keepalive-refusal.json`)
+}
+
+/**
+ * Inspect and preserve any structured non-renewal refusal returned by `report_keepalive`
+ * (e.g. `{ renewed: false, attempt_id, connection_id, phase, outcome, message, ... }`,
+ * requirement 4e32d1a5). Logs the complete credential-redacted structured payload,
+ * persists it for diagnostics when `connectionId` is provided, and clears stale
+ * refusal state once a subsequent keepalive renews cleanly.
+ */
+export function handleKeepaliveResponse(
+  response,
+  {
+    connectionId = null,
+    dir = CONNECTIONS_DIR,
+    verb = 'keepalive',
+    log = (line) => process.stderr.write(line),
+    onRefusal = null,
+  } = {},
+) {
+  const parsed = parseKeepaliveRefusal(response)
+  if (parsed.refused) {
+    if (connectionId) {
+      try {
+        writePrivateJson(keepaliveRefusalPath(connectionId, dir), {
+          recorded_at: new Date().toISOString(),
+          verb,
+          refusal: parsed.refusal,
+        })
+      } catch {
+        /* non-fatal diagnostics persistence */
+      }
+    }
+    if (typeof onRefusal === 'function') onRefusal(parsed.refusal)
+    log(
+      `devspec-remote-poll: activity verb ${verb} (report_keepalive) lease not renewed: ${formatKeepaliveRefusal(parsed.refusal)}\n`,
+    )
+    return { renewed: false, refusal: parsed.refusal }
+  }
+  if (connectionId) {
+    try {
+      fs.rmSync(keepaliveRefusalPath(connectionId, dir), { force: true })
+    } catch {
+      /* ignore */
+    }
+  }
+  return { renewed: true, refusal: null }
+}
+
 /**
  * Server-authoritative attachment decision — the SOLE attachment-adoption path.
  * The heartbeat echo (`hb.session_id`) is the one source of truth for which
@@ -2053,7 +2106,8 @@ async function main() {
         ...(subject ? { work_subject: subject } : {}),
       }
       try {
-        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
+        const res = await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
+        handleKeepaliveResponse(res, { connectionId, dir: CONNECTIONS_DIR, verb })
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })
       }
@@ -2093,7 +2147,25 @@ async function main() {
   }
 
   function activityVerbFailed(verb, name, e, { marker = null } = {}) {
-    process.stderr.write(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
+    const refusal = extractKeepaliveErrorRefusal(e)
+    if (refusal) {
+      if (verb === 'keepalive') {
+        try {
+          writePrivateJson(keepaliveRefusalPath(connectionId, CONNECTIONS_DIR), {
+            recorded_at: new Date().toISOString(),
+            verb,
+            refusal,
+          })
+        } catch {
+          /* non-fatal diagnostics persistence */
+        }
+      }
+      process.stderr.write(
+        `devspec-remote-poll: activity verb ${verb} (${name}) refused: ${formatKeepaliveRefusal(refusal)}\n`,
+      )
+    } else {
+      process.stderr.write(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
+    }
     // The server has no working attempt for us, so our turn marker is stale —
     // something already completed this turn (typically the agent's own
     // complete_turn). Keep re-asserting busy and the indicator flickers between
@@ -2131,7 +2203,7 @@ async function main() {
     const held = interactionContinuation
     if (!held) return
     try {
-      await mcpToolsCall({
+      const res = await mcpToolsCall({
         mcpUrl,
         token,
         connectionCapability,
@@ -2144,10 +2216,18 @@ async function main() {
         },
         timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
+      handleKeepaliveResponse(res, { connectionId, dir: CONNECTIONS_DIR, verb: 'interaction_keepalive' })
     } catch (e) {
-      process.stderr.write(
-        `devspec-remote-poll: exact interaction keepalive failed: ${e.message}\n`,
-      )
+      const refusal = extractKeepaliveErrorRefusal(e)
+      if (refusal) {
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive refused: ${formatKeepaliveRefusal(refusal)}\n`,
+        )
+      } else {
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive failed: ${e.message}\n`,
+        )
+      }
       if (/identity|not working|denied|authority/i.test(e.message || '')) {
         clearInteractionContinuation('keepalive_rejected')
       }

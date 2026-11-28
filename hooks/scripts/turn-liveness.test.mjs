@@ -8,11 +8,11 @@
  * open bubble was sealed empty and the answer arrived later as a separate message.
  */
 import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, describe, it } from 'node:test'
 
 import {
@@ -26,6 +26,8 @@ import {
   turnMarkerFile,
   turnProgressMarker,
 } from './turn-liveness.mjs'
+import { ID_WORK_SUBJECT_KINDS } from './work-subject.mjs'
+import { handleKeepaliveResponse, keepaliveRefusalPath } from './devspec-remote-poll.mjs'
 import { bondPath } from './terminal-status.mjs'
 
 const CONNECTION = '11111111-2222-4333-8444-555555555555'
@@ -57,6 +59,66 @@ describe('turnIsLive — what Claude Code shows decides, not the time since pick
     assert.equal(NO_SIGN_OF_LIFE_MS, 24 * HOUR)
     assert.equal(turnIsLive({ startedAt: NOW - 2 * HOUR }, { now: NOW }), true)
     assert.equal(turnIsLive({ startedAt: NOW - 23 * HOUR }, { now: NOW }), true)
+  })
+
+  it('pins NO_SIGN_OF_LIFE_MS and work_subject kinds against DevSpecV2 server TS and SQL migration (requirement 3c5147a7)', async (t) => {
+    const SERVER_WORK_SUBJECT = 'packages/core/src/connections/work-subject.ts'
+    const SERVER_MIGRATION = 'supabase/migrations/1772_agent_work_subject_and_24h_staleness_bound.sql'
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+    const named = process.env.DEVSPEC_V2_ROOT?.trim()
+    let serverRoot = null
+    if (named) {
+      serverRoot = path.resolve(named)
+      assert.ok(
+        fs.existsSync(path.join(serverRoot, SERVER_WORK_SUBJECT)),
+        `DEVSPEC_V2_ROOT names ${serverRoot}, which has no ${SERVER_WORK_SUBJECT}`,
+      )
+      assert.ok(
+        fs.existsSync(path.join(serverRoot, SERVER_MIGRATION)),
+        `DEVSPEC_V2_ROOT names ${serverRoot}, which has no ${SERVER_MIGRATION}`,
+      )
+    } else {
+      for (let dir = path.dirname(repoRoot); ; dir = path.dirname(dir)) {
+        const candidate = path.join(dir, 'devspecv2')
+        if (
+          fs.existsSync(path.join(candidate, SERVER_WORK_SUBJECT)) &&
+          fs.existsSync(path.join(candidate, SERVER_MIGRATION))
+        ) {
+          serverRoot = candidate
+          break
+        }
+        if (path.dirname(dir) === dir) break
+      }
+      if (!serverRoot) {
+        t.skip('no paired devspecv2 checkout with work-subject staleness contract beside this repo')
+        return
+      }
+    }
+
+    const workSubjectPath = path.join(serverRoot, SERVER_WORK_SUBJECT)
+    const tsx = path.join(serverRoot, 'node_modules/.bin/tsx')
+    let serverContract
+    if (fs.existsSync(tsx)) {
+      const script = `import { ACTIVITY_PROGRESS_STALENESS_HOURS, ACTIVITY_PROGRESS_STALENESS_MS, WORK_SUBJECT_KINDS } from ${JSON.stringify(workSubjectPath)}
+process.stdout.write(JSON.stringify({ ACTIVITY_PROGRESS_STALENESS_HOURS, ACTIVITY_PROGRESS_STALENESS_MS, WORK_SUBJECT_KINDS }))`
+      serverContract = JSON.parse(
+        execFileSync(tsx, ['-e', script], { cwd: serverRoot, encoding: 'utf8' }),
+      )
+    } else {
+      serverContract = await import(pathToFileURL(workSubjectPath).href)
+    }
+
+    const migrationSql = fs.readFileSync(path.join(serverRoot, SERVER_MIGRATION), 'utf8')
+    const sqlMatch = migrationSql.match(
+      /v_stale_before\s+timestamptz\s*:=\s*coalesce\(p_now,\s*now\(\)\)\s*-\s*interval\s*'(\d+)\s+hours'/i,
+    )
+    assert.ok(sqlMatch, 'server migration must define v_stale_before interval in hours')
+    const sqlHours = Number(sqlMatch[1])
+
+    assert.equal(NO_SIGN_OF_LIFE_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_MS)
+    assert.equal(NO_SIGN_OF_LIFE_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_HOURS * HOUR)
+    assert.equal(NO_SIGN_OF_LIFE_MS, sqlHours * HOUR)
+    assert.deepEqual([...ID_WORK_SUBJECT_KINDS, 'terminal'].sort(), [...serverContract.WORK_SUBJECT_KINDS].sort())
   })
 
   it('a command past 24 hours is live while its tool calls keep coming', () => {
@@ -147,5 +209,47 @@ describe('touch — the PostToolUse hook', () => {
       assert.equal(run.stdout, '')
     }
     assert.equal(readTurnActivity(CONNECTION, connectionsDir(home))?.turn > 0, true)
+  })
+})
+
+describe('handleKeepaliveResponse — preserves structured renewed:false refusals (requirement 4e32d1a5)', () => {
+  it('reads, logs, persists, and returns the full structured non-renewal payload instead of discarding it', () => {
+    const home = tempHome()
+    const dir = connectionsDir(home)
+    const logs = []
+    const seenRefusals = []
+    const serverRefusal = {
+      outcome: 'committed',
+      connection_id: CONNECTION,
+      attempt_id: '99999999-9999-4999-8999-999999999999',
+      phase: 'working',
+      renewed: false,
+      message:
+        'Lease NOT renewed: this attempt continues an answered question or a dismissal, and only that continuation renews it. Keep it alive with report_keepalive carrying the continuation identity and its attempt_id.',
+      guidance: { required_fields: ['attempt_id', 'interaction_event_id'] },
+    }
+    const result = handleKeepaliveResponse(serverRefusal, {
+      connectionId: CONNECTION,
+      dir,
+      verb: 'keepalive',
+      log: (line) => logs.push(line),
+      onRefusal: (refusal) => seenRefusals.push(refusal),
+    })
+    assert.deepEqual(result, { renewed: false, refusal: serverRefusal })
+    assert.deepEqual(seenRefusals, [serverRefusal])
+    assert.equal(logs.length, 1)
+    assert.ok(logs[0].includes('"renewed":false'))
+    assert.ok(logs[0].includes('"attempt_id":"99999999-9999-4999-8999-999999999999"'))
+    assert.ok(logs[0].includes('"required_fields":["attempt_id","interaction_event_id"]'))
+    const stored = JSON.parse(fs.readFileSync(keepaliveRefusalPath(CONNECTION, dir), 'utf8'))
+    assert.deepEqual(stored.refusal, serverRefusal)
+
+    // Subsequent renewed keepalive clears the persisted refusal cleanly.
+    const ok = handleKeepaliveResponse(
+      { outcome: 'committed', connection_id: CONNECTION, attempt_id: serverRefusal.attempt_id, phase: 'working', renewed: true, message: 'Working lease refreshed.' },
+      { connectionId: CONNECTION, dir, verb: 'keepalive', log: (line) => logs.push(line) },
+    )
+    assert.deepEqual(ok, { renewed: true, refusal: null })
+    assert.equal(fs.existsSync(keepaliveRefusalPath(CONNECTION, dir)), false)
   })
 })

@@ -1,6 +1,7 @@
 /**
  * The DevSpec line under Claude Code's prompt, and a toast when it changes (item
- * c6dcb524).
+ * c6dcb524), naming the DevSpec work under way in the interface's own words (item
+ * abbf38d1: scripts/terminal-activity.mjs).
  *
  * A Claude Code function-hooks module: `hooks.json` names it under `modules`, next
  * to the plugin's command hooks. With it present the command hooks still ran on
@@ -38,8 +39,16 @@ import {
   transitionToast,
   workChange,
 } from './scripts/terminal-status.mjs'
+import {
+  activityLabel,
+  emptyTracker,
+  observeToolCall,
+  observeWake,
+  readTurnView,
+} from './scripts/terminal-activity.mjs'
 
 type View = Awaited<ReturnType<typeof readConnectionView>>
+type Turn = Awaited<ReturnType<typeof readTurnView>>
 
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
@@ -50,14 +59,20 @@ export const register: Register = (on) => {
   clearTerminalWaitWhenAnswered(on)
   watchTurnsForStop(on)
   watchTurnsForTelemetry(on)
-  mirrorAndRecallPrompts(on)
 
   // Items this conversation's own claims hold, oldest first, as DevSpec answered
   // them. Held by the module, so a reload of the plugin starts it empty.
   let work: string[] = []
+  // What this conversation has seen of DevSpec work (wakes and DevSpec's answers to
+  // its own calls), in-process only, for the activity label.
+  let tracker = emptyTracker()
   // undefined until the first reading, so the baseline is never announced.
   let lastView: View | undefined = undefined
+  let lastTurn: Turn = null
   let lastLine: string | undefined = undefined
+
+  const lineFor = (view: View | null, turn: Turn) =>
+    formatStatusLine(view, view?.state === 'connected' ? activityLabel({ turn, tracker, work }) : null)
 
   on('session.start', async ($, e, next) => {
     // A `-p` run or an SDK host has no prompt to draw under.
@@ -75,7 +90,11 @@ export const register: Register = (on) => {
       const toast = transitionToast(lastView, view)
       lastView = view
       if (toast) $.ui.toast(toast, { timeoutMs: 8_000 })
-      const line = formatStatusLine(view, view?.state === 'connected' ? work : [])
+      const turn = view?.state === 'connected'
+        ? await readTurnView({ home, connectionId: view.connectionId, readText }).catch(() => null)
+        : null
+      lastTurn = turn
+      const line = lineFor(view, turn)
       if (line !== lastLine) {
         lastLine = line
         $.ui.status(line)
@@ -101,22 +120,33 @@ export const register: Register = (on) => {
     return next(e)
   })
 
+  // A wake from DevSpec (a check job, a notice, an automation run) names its work
+  // before the model reads it. Observed only, on the module's one prompt hook: the
+  // prompt goes on unchanged.
+  mirrorAndRecallPrompts(on, {
+    observe: (e) => {
+      if (e.origin?.kind === 'task-notification' && typeof e.text === 'string') {
+        tracker = observeWake(tracker, e.text, Date.now())
+      }
+    },
+  })
+
   on('tool.call', { tool: /^mcp__(?:plugin_devspec_)?devspec__/ }, async ($, e, next) => {
     const ran = await next(e)
     if (devspecVerb(e.tool) === null || ran.deny !== undefined) return ran
-    const change = workChange({
+    const call = {
       tool: e.tool,
       input: e,
       resultText: ran.text,
       isError: ran.isError === true,
-    })
-    if (change) {
-      work = applyWorkChange(work, change)
-      const line = formatStatusLine(lastView ?? null, lastView?.state === 'connected' ? work : [])
-      if (line !== lastLine) {
-        lastLine = line
-        $.ui.status(line)
-      }
+    }
+    const change = workChange(call)
+    if (change) work = applyWorkChange(work, change)
+    tracker = observeToolCall(tracker, call, Date.now())
+    const line = lineFor(lastView ?? null, lastTurn)
+    if (line !== lastLine) {
+      lastLine = line
+      $.ui.status(line)
     }
     return ran
   })

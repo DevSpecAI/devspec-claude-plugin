@@ -20,6 +20,7 @@ import {
   transitionToast,
   workChange,
 } from './terminal-status.mjs'
+import { activityLabel, emptyTracker, observeToolCall } from './terminal-activity.mjs'
 import { saveConversationProject } from './conversation-project.mjs'
 import { disabledStatePatch, patchConnectionState } from './devspec-remote-poll.mjs'
 
@@ -134,17 +135,22 @@ test('the first reading is never announced; connecting afterwards is', async () 
   assert.equal(transitionToast(v, v), undefined)
 })
 
-test('claimed work shows by short code and clears when the work is recorded', async () => {
+test('claimed work shows by its title and clears when the work is recorded', async () => {
   const { view } = connectedHome()
   const v = await view()
   const tool = 'mcp__plugin_devspec_devspec__claim_work_item'
-  let work = applyWorkChange([], workChange({
+  const claim = {
     tool,
     input: { task_id: ITEM_ID },
-    resultText: JSON.stringify({ id: ITEM_ID, title: 'x', claim_success: true }),
+    resultText: JSON.stringify({ id: ITEM_ID, title: 'Fix the login redirect', claim_success: true }),
     isError: false,
-  }))
-  assert.equal(formatStatusLine(v, work), 'Cosmic Raven · DevSpec · working on c6dcb524')
+  }
+  let work = applyWorkChange([], workChange(claim))
+  const tracker = observeToolCall(emptyTracker(), claim, 1)
+  // Between turns the claim is still this conversation's work.
+  assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker, work })), 'Cosmic Raven · DevSpec · working on “Fix the login redirect”')
+  // Without a title DevSpec gave, the short code stands in.
+  assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker: emptyTracker(), work })), 'Cosmic Raven · DevSpec · working on c6dcb524')
 
   work = applyWorkChange(work, workChange({
     tool: 'mcp__devspec__record_implementation',

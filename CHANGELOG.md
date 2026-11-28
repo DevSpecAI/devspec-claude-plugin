@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.60.10 - 2026-11-28
+
+- **The DevSpec line under Claude Code's prompt now says what Claude is doing for DevSpec right now, in the same words DevSpec shows.** Instead of a short task code, it reads, for example, "Ruling on conflict check", "Ruling on duplicate check", "Fixing broken PR #412", "Running “Nightly dependency sweep”", "Answering a room message" or "Implementing “Fix the login redirect”". It shows the same way when the terminal is connected without a room.
+- **A check or notice that arrives while Claude is working on a task shows its own label until it's dealt with**, then the line goes back to the task. The label stays up between steps and while Claude waits on its own background work, and clears when the work ends.
+- The line only reads what the plugin already knows. It adds no requests to DevSpec and no messages to the room.
+- Update the plugin and start a new conversation to pick this up.
+
 ## 0.60.9 - 2026-11-28
 
 - **Background checks, notices, and automations no longer accidentally pick up a waiting room message.** When Claude started working on a check job, a DevSpec notice, an automation run, or a terminal prompt while a room message was waiting in the queue, the plugin used to send an unnamed pickup that could steal the waiting message and mark it as being worked on before Claude saw it. The plugin now names the exact kind of work Claude is doing (a room message, terminal prompt, notice, check job, or automation run) and never sends an unnamed pickup, so waiting room messages stay waiting until Claude actually picks them up.

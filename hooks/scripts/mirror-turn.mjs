@@ -76,7 +76,9 @@ import {
   delegationText,
   deliveredPicture,
   ensureTrailState,
+  extractDelegationTrailRefusal,
   latestDeliveredCommand,
+  parseDelegationTrailOutcome,
   pictureKey,
   postLatest,
   recordDeliveredPicture,
@@ -469,8 +471,9 @@ export async function updateDelegationTrail(state, {
     isDelivered: (payload) => deliveredPicture(connectionId, { dir, turn: marker.startedAt }) === pictureKey(payload),
     onDelivered: (payload) => recordDeliveredPicture(connectionId, { dir, turn: marker.startedAt, key: pictureKey(payload) }),
     post: async ({ event, text }) => {
+      const secrets = [auth.token, state.connection_capability]
       try {
-        await call({
+        const res = await call({
           mcpUrl: auth.mcpUrl,
           token: auth.token,
           name: 'post_session_message',
@@ -483,11 +486,22 @@ export async function updateDelegationTrail(state, {
             trail_events: [event],
             ...trail.identity,
           },
-          timeoutMs: 8_000,
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
+        const outcome = parseDelegationTrailOutcome(res, secrets)
+        if (!outcome.ok) {
+          process.stderr.write(
+            `[devspec-delegation-trail] ${JSON.stringify({ reason: outcome.reason, refusal: outcome.refusal })}\n`,
+          )
+          return { ok: false, refusal: outcome.refusal }
+        }
         return true
-      } catch {
-        return false
+      } catch (err) {
+        const refusal = extractDelegationTrailRefusal(err, secrets)
+        process.stderr.write(
+          `[devspec-delegation-trail] ${JSON.stringify({ reason: 'server_refused', refusal })}\n`,
+        )
+        return { ok: false, refusal }
       }
     },
   })

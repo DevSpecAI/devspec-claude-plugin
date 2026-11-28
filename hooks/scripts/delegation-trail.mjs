@@ -295,6 +295,73 @@ export function pictureKey(payload) {
  * A lock older than the hook timeout (hooks.json gives these hooks 10 s) belongs to a
  * holder Claude Code has already killed, so it is taken over.
  */
+function asPlainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+}
+
+function redactRefusalSecrets(value, secrets = []) {
+  const known = secrets.filter((s) => typeof s === 'string' && s.length >= 8)
+  const scrub = (text) => {
+    let out = text
+    for (const secret of known) out = out.split(secret).join('[REDACTED]')
+    return out.replace(/dvsc_[A-Za-z0-9_-]+/g, '[REDACTED_CONNECTION_CAPABILITY]')
+  }
+  const visit = (item) => {
+    if (typeof item === 'string') return scrub(item)
+    if (Array.isArray(item)) return item.map(visit)
+    const obj = asPlainObject(item)
+    if (!obj) return item
+    return Object.fromEntries(
+      Object.entries(obj)
+        .filter(([k]) => !['token', 'connection_capability', 'connectionCapability', '_meta'].includes(k))
+        .map(([k, v]) => [k, visit(v)]),
+    )
+  }
+  return visit(value)
+}
+
+/** Preserve the full structured refusal from a thrown MCP error (requirement 4e32d1a5). */
+export function extractDelegationTrailRefusal(error, secrets = []) {
+  const details = asPlainObject(error?.details)
+  if (details && Object.keys(details).length > 0) {
+    const preserved = { ...details }
+    if (typeof error?.code === 'string' && preserved.code === undefined) preserved.code = error.code
+    if (Number.isInteger(error?.status) && preserved.status === undefined) preserved.status = error.status
+    return redactRefusalSecrets(preserved, secrets)
+  }
+  const fallback = {
+    message: error instanceof Error ? error.message : String(error),
+    ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+    ...(Number.isInteger(error?.status) ? { status: error.status } : {}),
+  }
+  return redactRefusalSecrets(fallback, secrets)
+}
+
+/** Classify a resolved delegation trail post so error/skipped responses preserve refusal details and are never marked delivered. */
+export function parseDelegationTrailOutcome(res, secrets = []) {
+  const obj = asPlainObject(res)
+  if (!obj) return { ok: true }
+  const inner = asPlainObject(obj.result)
+  if (obj.isError === true || inner?.isError === true) {
+    const structured =
+      asPlainObject(obj.structuredContent) ||
+      asPlainObject(inner?.structuredContent) ||
+      asPlainObject(obj.details) ||
+      asPlainObject(obj.refusal) ||
+      { ...obj }
+    return { ok: false, reason: 'server_refused', refusal: redactRefusalSecrets({ ...structured }, secrets) }
+  }
+  const delivery = asPlainObject(obj.delivery)
+  const deliveryStatus = typeof delivery?.status === 'string' ? delivery.status : null
+  if (deliveryStatus === 'skipped' || obj.skipped === true || obj.noop === true) {
+    return { ok: false, reason: 'delivery_skipped', refusal: redactRefusalSecrets({ ...obj }, secrets) }
+  }
+  if (deliveryStatus === 'rejected' || obj.error !== undefined) {
+    return { ok: false, reason: 'server_refused', refusal: redactRefusalSecrets({ ...obj }, secrets) }
+  }
+  return { ok: true }
+}
+
 const LOCK_STALE_MS = 15_000
 
 export async function postLatest(connectionId, {
@@ -330,13 +397,20 @@ export async function postLatest(connectionId, {
     }
   }
   let posted = 0
+  let refusal
   try {
     for (;;) {
       fs.rmSync(dirty, { force: true })
       const payload = build()
       if (payload && !isDelivered(payload)) {
-        const ok = await post(payload)
-        if (!ok) break
+        const result = await post(payload)
+        const ok = typeof result === 'object' && result !== null ? result.ok !== false : Boolean(result)
+        if (!ok) {
+          if (result && typeof result === 'object' && result.refusal !== undefined) {
+            refusal = result.refusal
+          }
+          break
+        }
         onDelivered(payload)
         posted++
       }
@@ -345,5 +419,5 @@ export async function postLatest(connectionId, {
   } finally {
     fs.rmSync(lock, { force: true })
   }
-  return { posted, deferred: false }
+  return { posted, deferred: false, ...(refusal !== undefined ? { refusal } : {}) }
 }

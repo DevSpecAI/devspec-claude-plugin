@@ -2338,7 +2338,7 @@ async function main() {
           interaction_pre_persistence_failure: true,
           ...continuationIdentity(event),
         },
-        timeoutMs: 10_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(

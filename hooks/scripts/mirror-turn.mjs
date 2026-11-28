@@ -1484,6 +1484,7 @@ async function main() {
               connectionCapability: state.connection_capability,
               name: 'report_pickup',
               arguments: args,
+              timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             }),
           })
           if (admitted) {
@@ -1671,6 +1672,7 @@ async function main() {
                 reason: 'turn_end',
                 ...continuationIdentity(stopDecision.continuation),
               },
+              timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             })
             clearStoredContinuation(connectionId)
           } catch {
@@ -1689,7 +1691,13 @@ async function main() {
           })
           for (const args of calls) {
             try {
-              await mcpToolsCall({ mcpUrl, token, name: 'report_complete', arguments: args })
+              await mcpToolsCall({
+                mcpUrl,
+                token,
+                name: 'report_complete',
+                arguments: args,
+                timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+              })
             } catch {
               /* non-fatal — the poller's marker-driven backstop still runs */
             }

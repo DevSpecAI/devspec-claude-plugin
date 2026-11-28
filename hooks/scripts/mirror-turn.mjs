@@ -103,6 +103,7 @@ import {
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
 import {
   extractWakeWorkSubject,
+  formatKeepaliveRefusal,
   normalizeWorkSubject,
   TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
 } from './work-subject.mjs'
@@ -1488,9 +1489,13 @@ async function main() {
       if (sessionId) {
         const scope = localTurnScope(state, sessionId)
         if (scope) {
+          let localTurnRefusal = null
           const admitted = await startLocalTurn({
             scope,
             previousAttemptId: state.local_turn?.attempt_id ?? null,
+            onRefusal: (refusal) => {
+              localTurnRefusal = refusal
+            },
             call: (args) => mcpToolsCall({
               mcpUrl,
               token,
@@ -1500,9 +1505,37 @@ async function main() {
               timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             }),
           })
+          const localTurnRefusalFile = path.join(CONNECTIONS_DIR, `${connectionId}.local-turn-refusal.json`)
           if (admitted) {
             patchOwnState(connectionId, { local_turn: admitted })
             promptPickedUp = true
+            try {
+              fs.rmSync(localTurnRefusalFile, { force: true })
+            } catch {
+              /* ignore */
+            }
+          } else if (localTurnRefusal) {
+            const serializedRefusal = formatKeepaliveRefusal(localTurnRefusal)
+            let persistedRefusal = localTurnRefusal
+            try {
+              persistedRefusal = JSON.parse(serializedRefusal)
+            } catch {
+              /* fallback to raw object */
+            }
+            try {
+              writePrivateJson(localTurnRefusalFile, {
+                recorded_at: new Date().toISOString(),
+                connection_id: connectionId,
+                refusal: persistedRefusal,
+              })
+            } catch {
+              /* non-fatal */
+            }
+            try {
+              process.stderr.write(`[devspec-local-turn] local prompt pickup refused: ${serializedRefusal}\n`)
+            } catch {
+              /* ignore */
+            }
           }
         }
       } else {

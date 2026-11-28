@@ -15,7 +15,6 @@ import { after, describe, it } from 'node:test'
 import {
   delegatedChildren,
   delegationEvent,
-  delegationText,
   deliveredPicture,
   ensureTrailState,
   latestDeliveredCommand,
@@ -106,10 +105,6 @@ describe('delegationEvent — one nested group the Activity panel already render
     assert.equal(event.summary, '2 agents finished')
     assert.equal(event.completedAt, new Date(T0 + 60_500).toISOString())
     assert.equal(event.durationMs, 60_500)
-    // The text only ever grows, so the server's prefix fold keeps it whole.
-    const text = delegationText(lines, 1)
-    assert.equal(text, ['Delegated work', '- Started review docs', '- Started run checks', '- review docs finished after 45s', '- run checks finished after 60s'].join('\n'))
-    assert.ok(text.startsWith(delegationText(lines.slice(0, 3), 1)))
   })
 
   it('a turn that delegated nothing has no group', () => {
@@ -176,7 +171,9 @@ describe('updateDelegationTrail — what reaches post_session_message', () => {
       assert.equal(request.arguments.connection_id, CONNECTION)
       assert.equal(request.arguments.command_turn_id, TURN_ID)
       assert.equal(request.arguments.command_message_id, MESSAGE_ID)
-      assert.ok(request.arguments.message.length > 0, 'a trail post must carry text')
+      // Activity only: DevSpec keeps no text copy of agents' work (task 6b502a81, decision 3839fbf6).
+      assert.equal(request.arguments.message, undefined)
+      assert.equal(request.arguments.work_trail, undefined)
     }
     assert.equal(calls[0].arguments.trail_events[0].children[0].status, 'running')
     assert.equal(calls[1].arguments.trail_events[0].children[0].status, 'completed')

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.60.11 - 2026-11-28
+
+- **When Claude hands work to subagents, the room's Activity gets only the subagent list it shows, not a second written-out copy.** That copy went nowhere anyone could see it, so it is no longer sent. Activity shows the same subagents as before, live and after they finish.
+- Needs DevSpec's matching update, which accepts Activity without a text copy.
+- Update the plugin and start a new conversation to pick this up.
+
 ## 0.60.10 - 2026-11-28
 
 - **The DevSpec line under Claude Code's prompt now says what Claude is doing for DevSpec right now, in the same words DevSpec shows.** Instead of a short task code, it reads, for example, "Ruling on conflict check", "Ruling on duplicate check", "Fixing broken PR #412", "Running “Nightly dependency sweep”", "Answering a room message" or "Implementing “Fix the login redirect”". It shows the same way when the terminal is connected without a room.

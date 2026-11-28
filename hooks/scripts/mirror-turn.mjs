@@ -73,7 +73,6 @@ import {
   DELEGATED_KINDS,
   delegatedChildren,
   delegationEvent,
-  delegationText,
   deliveredPicture,
   ensureTrailState,
   extractDelegationTrailRefusal,
@@ -465,13 +464,13 @@ export async function updateDelegationTrail(state, {
     build: () => {
       const lines = readOwnedLines(connectionId, marker, dir)
       const event = delegationEvent(delegatedChildren(lines, marker.startedAt), { seq: trail.delegationSeq })
-      return event ? { event, text: delegationText(lines, marker.startedAt) } : null
+      return event ? { event } : null
     },
     // Unchanged pictures are not re-sent (item 8ea07be1): after an answer, a repeat
     // can only open an empty bubble.
     isDelivered: (payload) => deliveredPicture(connectionId, { dir, turn: marker.startedAt }) === pictureKey(payload),
     onDelivered: (payload) => recordDeliveredPicture(connectionId, { dir, turn: marker.startedAt, key: pictureKey(payload) }),
-    post: async ({ event, text }) => {
+    post: async ({ event }) => {
       const secrets = [auth.token, state.connection_capability]
       try {
         const res = await call({
@@ -482,7 +481,6 @@ export async function updateDelegationTrail(state, {
             connection_id: connectionId,
             agent_name: AGENT_NAME,
             phase: 'trail',
-            message: text,
             trail_events: [event],
             ...trail.identity,
           },

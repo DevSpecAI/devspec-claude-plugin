@@ -23,7 +23,7 @@ import {
   turnIdentity,
 } from './delegation-trail.mjs'
 import { McpToolRefusalError } from './mcp-call.mjs'
-import { recordOwnedEnd, recordOwnedLaunch, stillAlive, subagentStillWaiting, turnMarkerPath, updateDelegationTrail } from './mirror-turn.mjs'
+import { ownedWorkPath, recordOwnedEnd, recordOwnedLaunch, stillAlive, subagentStillWaiting, turnMarkerPath, updateDelegationTrail } from './mirror-turn.mjs'
 
 const CONNECTION = '11111111-2222-4333-8444-555555555555'
 const SESSION = '86e8b437-8c8e-4882-b1e7-24b4a2aeb7c6'
@@ -387,5 +387,28 @@ describe('stillAlive — the host stops listing a subagent while it waits on its
   })
   it('lets it go once nothing it started is listed', () => {
     assert.equal(stillAlive('acd5458b776d87b57', lines, new Set(['b1ldwo0qm', 'bj2npe9zb'])), false)
+  })
+})
+
+// Item 1feff4c8: a helper restarted with SendMessage after it ended in the same turn
+// is running again, and can end again.
+describe('a helper restarted within its turn', () => {
+  it('reads as running after the restart and ended after its second end', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-delegation-restart-'))
+    try {
+      const startedAt = T0 + 300
+      fs.writeFileSync(turnMarkerPath(CONNECTION, dir), JSON.stringify({ startedAt }))
+      const lines = () => fs.readFileSync(ownedWorkPath(CONNECTION, dir), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      recordOwnedLaunch(CONNECTION, { id: 'a19abafbc760de29e', kind: 'subagent', label: 'Stripe upgrade' }, { dir, now: startedAt + 1_000 })
+      assert.equal(recordOwnedEnd(CONNECTION, 'a19abafbc760de29e', { dir, now: startedAt + 2_000 }), true)
+      assert.equal(recordOwnedEnd(CONNECTION, 'a19abafbc760de29e', { dir, now: startedAt + 2_500 }), false)
+      recordOwnedLaunch(CONNECTION, { id: 'a19abafbc760de29e', kind: 'subagent' }, { dir, now: startedAt + 3_000 })
+      const running = delegatedChildren(lines(), startedAt)
+      assert.deepEqual(running.map((c) => [c.id, c.label, c.status]), [['a19abafbc760de29e', 'Stripe upgrade', 'running']])
+      assert.equal(recordOwnedEnd(CONNECTION, 'a19abafbc760de29e', { dir, now: startedAt + 4_000 }), true)
+      assert.equal(delegatedChildren(lines(), startedAt)[0].status, 'completed')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

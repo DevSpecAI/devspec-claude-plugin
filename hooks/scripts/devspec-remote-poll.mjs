@@ -418,12 +418,17 @@ function writeTurnMarker(connectionId, { workSubject = undefined, pickedUp = und
       : existingLive && typeof existing?.workSubjectAttemptId === 'string' && existing.workSubjectAttemptId.trim()
         ? existing.workSubjectAttemptId.trim()
         : null
+  // A turn mirror-turn.mjs marked as the agent's own work (item 1feff4c8) stays so
+  // while its subject is unchanged: recording the pickup must not relabel it.
+  const keepsOwnWork =
+    existingLive && existing?.ownWork === true && normalizeWorkSubject(existing?.workSubject)?.kind === resolvedSubject?.kind
   const next = {
     startedAt,
     ...(existingLive && existing?.held === true ? { held: true } : {}),
     ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
     ...(resolvedPickedUp ? { pickedUp: true } : {}),
     ...(resolvedAttemptId ? { workSubjectAttemptId: resolvedAttemptId } : {}),
+    ...(keepsOwnWork ? { ownWork: true } : {}),
   }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })

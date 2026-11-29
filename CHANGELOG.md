@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.12 - 2026-11-29
+
+Room messages arrive even when optional reference data is unreadable. Related rooms appear once in the room file with their optional match reason.
+
 ## 0.60.11 - 2026-11-28
 
 - **When Claude hands work to subagents, the room's Activity gets only the subagent list it shows, not a second written-out copy.** That copy went nowhere anyone could see it, so it is no longer sent. Activity shows the same subagents as before, live and after they finish.

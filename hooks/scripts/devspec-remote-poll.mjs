@@ -100,8 +100,10 @@ import { clearTurnCommands, completionArguments, deliveredCommands, pickupArgume
 import { usageRefusalArguments } from './usage-refusal.mjs'
 import {
   extractKeepaliveErrorRefusal,
+  extractPickupAttemptId,
   formatKeepaliveRefusal,
   isNonCommandWorkSubject,
+  markerAfterPickup,
   normalizeWorkSubject,
   parseKeepaliveRefusal,
   TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
@@ -375,26 +377,46 @@ function readTurnMarker(connectionId) {
   }
 }
 /**
+ * Record a pickup's answer on the turn it was sent for (item 108c4d26), never on
+ * any other. `markerAfterPickup` decides whether the marker on disk is still that
+ * turn; the write opens the existing file (`r+`) rather than creating one, so a
+ * turn whose Stop removed the marker while the pickup was in flight stays ended:
+ * recreating it reported the agent busy with old work until the 24-hour backstop.
+ * Returns true when the marker was updated.
+ */
+export function recordPickupOnTurnMarker(file, pickup) {
+  let fd
+  try {
+    fd = fs.openSync(file, 'r+')
+  } catch {
+    return false
+  }
+  try {
+    let current = null
+    try {
+      current = JSON.parse(fs.readFileSync(fd, 'utf8'))
+    } catch {
+      return false
+    }
+    const next = markerAfterPickup(current, pickup)
+    if (!next) return false
+    const text = JSON.stringify(next)
+    fs.ftruncateSync(fd, 0)
+    fs.writeSync(fd, text, 0, 'utf8')
+    return true
+  } catch {
+    return false
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/**
  * Start or refresh a turn marker at honest pickup (room command, automation run,
  * or interaction continuation). Preserves `startedAt` and `held` when a turn is
  * already live so owned background work is never detached, and records the exact
  * `workSubject` so keepalives, polls, and non-command pickups never guess.
  */
-function extractPickupAttemptId(res) {
-  if (!res || typeof res !== 'object') return null
-  if (typeof res.attempt_id === 'string' && res.attempt_id.trim()) return res.attempt_id.trim()
-  const text = res?.content?.[0]?.text ?? res?.result?.content?.[0]?.text
-  if (typeof text === 'string') {
-    try {
-      const parsed = JSON.parse(text)
-      if (typeof parsed?.attempt_id === 'string' && parsed.attempt_id.trim()) return parsed.attempt_id.trim()
-    } catch {
-      /* ignore */
-    }
-  }
-  return null
-}
-
 function writeTurnMarker(connectionId, { workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined } = {}) {
   if (!connectionId) return null
   const existing = readTurnMarker(connectionId)
@@ -2094,9 +2116,13 @@ async function main() {
           timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
         lastTurnPickedUpStartedAt = marker?.startedAt ?? null
-        const attemptId = extractPickupAttemptId(pickupRes)
-        if (attemptId) {
-          writeTurnMarker(connectionId, { workSubject: subject, pickedUp: true, workSubjectAttemptId: attemptId })
+        // Only the turn this pickup was for, and only while it lasts (item 108c4d26).
+        if (typeof marker?.startedAt === 'number') {
+          recordPickupOnTurnMarker(turnMarkerPath(connectionId), {
+            startedAt: marker.startedAt,
+            subject,
+            attemptId: extractPickupAttemptId(pickupRes),
+          })
         }
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })

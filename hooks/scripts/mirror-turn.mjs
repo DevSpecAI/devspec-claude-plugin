@@ -101,6 +101,7 @@ import {
 } from './turn-commands.mjs'
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
 import {
+  extractPickupAttemptId,
   extractWakeWorkSubject,
   formatKeepaliveRefusal,
   normalizeWorkSubject,
@@ -163,21 +164,6 @@ function markerIsLive(connectionId, marker, { dir = CONNECTIONS_DIR, now = Date.
  * Preserves `startedAt`, `workSubject`, and `pickedUp` when the turn is already live
  * (including across `held: true` Stops) unless a new explicit value is supplied.
  */
-function extractPickupAttemptId(res) {
-  if (!res || typeof res !== 'object') return null
-  if (typeof res.attempt_id === 'string' && res.attempt_id.trim()) return res.attempt_id.trim()
-  const text = res?.content?.[0]?.text ?? res?.result?.content?.[0]?.text
-  if (typeof text === 'string') {
-    try {
-      const parsed = JSON.parse(text)
-      if (typeof parsed?.attempt_id === 'string' && parsed.attempt_id.trim()) return parsed.attempt_id.trim()
-    } catch {
-      /* ignore */
-    }
-  }
-  return null
-}
-
 function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined, ownWork = undefined } = {}) {
   if (!connectionId) return null
   // A turn that is already live keeps its start. A held turn's start bounds which

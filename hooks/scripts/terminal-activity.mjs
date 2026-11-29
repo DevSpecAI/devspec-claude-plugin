@@ -144,6 +144,7 @@ export function wakeDetails(text) {
         noticeType: field('notice_type'),
         systemKind: kind === 'system_notice' ? field('kind') : null,
         prNumber: prNumberFrom(summary),
+        audience: field('audience'),
       })
     } else if (type === 'automation_run') {
       const dispatch = obj && obj.dispatch && typeof obj.dispatch === 'object' ? obj.dispatch : null
@@ -159,7 +160,7 @@ export function wakeDetails(text) {
 
 /** A fresh tracker: what this conversation has seen of DevSpec work, in-process only. */
 export function emptyTracker() {
-  return { details: [], checks: [], runs: [], notices: [], ended: [], titles: [] }
+  return { details: [], checks: [], runs: [], notices: [], ended: [], titles: [], lastWriteAt: 0 }
 }
 
 function remember(list, entry, keyOf) {
@@ -190,6 +191,7 @@ export function pruneTracker(tracker, { turn, work = [] }) {
     notices: tracker.notices.filter(current),
     ended: tracker.ended.filter(current),
     titles: tracker.titles.filter((t) => claimed.has(t.id)),
+    lastWriteAt: tracker.lastWriteAt || 0,
   }
 }
 
@@ -203,7 +205,9 @@ export function observeWake(tracker, text, at) {
     const merged = { ...(next.details.find((d) => byKindId(d) === byKindId(detail)) || {}), ...stripEmpty(detail), at }
     next = { ...next, details: remember(next.details, merged, byKindId) }
     if (detail.kind === 'server_notice' || detail.kind === 'system_notice') {
-      next = { ...next, notices: remember(next.notices, { id: detail.id, at }, byId) }
+      const notice = { id: detail.id, at }
+      if (detail.audience === 'for_the_record') notice.forTheRecord = true
+      next = { ...next, notices: remember(next.notices, notice, byId) }
     }
   }
   return next
@@ -220,6 +224,14 @@ function verbOf(toolName) {
   const match = /^mcp__(?:plugin_devspec_)?devspec__([a-z_]+)$/.exec(String(toolName || ''))
   return match ? match[1] : null
 }
+
+/**
+ * DevSpec verbs that only read. Every other DevSpec call the agent makes changes
+ * something: settling a flag, ruling a check, updating a task, posting. That is how
+ * a notice taken mid-turn is seen to be dealt with (item b517f4ce), since DevSpec
+ * asks agents to settle most notices quietly, with no room reply.
+ */
+const READ_VERB = /^(get|search|list|read|verify|query)_|^devspec_help_search$/
 
 const TASK_WRITE_VERBS = new Set([
   'record_implementation',
@@ -285,6 +297,9 @@ export function observeToolCall(tracker, { tool, input, resultText, isError }, a
     // A write about task work means the agent is back on its task.
     next = endNotices(next, next.notices.map((n) => n.id), at)
   }
+  // A write DevSpec took. A claim it refused changed nothing, like an error.
+  const took = answer.claim_success !== false && answer.claimed !== false
+  if (took && !READ_VERB.test(verb)) next = { ...next, lastWriteAt: Math.max(next.lastWriteAt || 0, at) }
   return next
 }
 
@@ -407,8 +422,14 @@ export function activityLabel({ turn, tracker = emptyTracker(), work = [] }) {
     (subject?.kind === 'check_job' && !ended(tracker, `check_job:${subjectId}`, since) ? { id: subjectId } : null)
   if (check) return checkJobLabel(check.checkKind || detailFor(tracker, 'check_job', check.id)?.checkKind || null)
 
+  // A notice taken in the middle of other work shows only until it is dealt with
+  // (item b517f4ce): a for-the-record notice needs nothing, and any DevSpec write
+  // after it means the agent acted on it and is back on the turn's work. The notice
+  // that started the turn is the turn's work, so it keeps its label until answered
+  // or the turn ends.
+  const settledMidTurn = (n) => n.id !== subjectId && (n.forTheRecord === true || (tracker.lastWriteAt || 0) > n.at)
   const notice =
-    [...tracker.notices].reverse().find((n) => n.at >= since) ||
+    [...tracker.notices].reverse().find((n) => n.at >= since && !settledMidTurn(n)) ||
     ((subject?.kind === 'server_notice' || subject?.kind === 'system_notice') && !ended(tracker, `notice:${subjectId}`, since)
       ? { id: subjectId }
       : null)

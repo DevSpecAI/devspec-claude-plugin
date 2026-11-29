@@ -25,6 +25,7 @@
  */
 import type { Register } from 'claude-code'
 
+import { hookCommandKey, hookLimitMs } from './scripts/hook-limit-table.mjs'
 import { startDevspecControls, watchTurnsForStop } from './devspec-control'
 import { watchTurnsForTelemetry } from './devspec-telemetry'
 import { clearTerminalWaitWhenAnswered } from './terminal-wait'
@@ -117,7 +118,8 @@ export const register: Register = (on) => {
       abortTurn: (turnId) => $.turn.abort({ turnId }),
       runCommand: (command, args) => $.command.run({ command, args }),
       readSettings: () => $.settings.read(),
-      run: (argv) => $.process.run(argv, { timeoutMs: 15_000 }),
+      // Telemetry sends and control acks: each run's limit is its command's own.
+      run: (argv) => $.process.run(argv, { timeoutMs: hookLimitMs(hookCommandKey(argv) ?? '') }),
       every: (ms, fn) => {
         $.clock.every(ms, fn)
       },

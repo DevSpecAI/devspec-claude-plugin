@@ -19,6 +19,7 @@
  */
 import type { Register } from 'claude-code'
 
+import { hookLimitMs } from './scripts/hook-limit-table.mjs'
 import { boundConnectionId, terminalWaitPath } from './scripts/terminal-status.mjs'
 
 export function clearTerminalWaitWhenAnswered(on: Parameters<Register>[0]) {
@@ -35,7 +36,7 @@ export function clearTerminalWaitWhenAnswered(on: Parameters<Register>[0]) {
         if (!connectionId || (await readText(terminalWaitPath(home, connectionId))) === null) return
         await $.process.run(['node', `${$.plugin.root}/hooks/scripts/terminal-wait.mjs`, 'clear'], {
           stdin: JSON.stringify({ hook_event_name: 'ToolCallSettled', session_id: conversationId }),
-          timeoutMs: 15_000,
+          timeoutMs: hookLimitMs('terminal-wait.mjs clear'),
         })
       })().catch(() => undefined)
     }

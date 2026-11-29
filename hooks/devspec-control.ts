@@ -20,6 +20,7 @@
  */
 import type { Register } from 'claude-code'
 
+import { hookLimitMs } from './scripts/hook-limit-table.mjs'
 import { boundConnectionId } from './scripts/terminal-status.mjs'
 import { effortChangedRecord, parseTelemetryRecord, telemetryPath } from './scripts/agent-telemetry.mjs'
 import {
@@ -81,7 +82,7 @@ export function watchTurnsForStop(on: Parameters<Register>[0]): void {
         if (await stopHookRan()) return
         await $.process.run(['node', `${$.plugin.root}/hooks/scripts/mirror-turn.mjs`, 'stop'], {
           stdin: JSON.stringify({ hook_event_name: 'Stop', session_id: conversationId, stop_hook_active: false }),
-          timeoutMs: 30_000,
+          timeoutMs: hookLimitMs('mirror-turn.mjs stop'),
         })
       })().catch(() => undefined)
     }

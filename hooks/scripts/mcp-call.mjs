@@ -16,6 +16,15 @@
 
 import { LOADED_PLUGIN_VERSION, versionedConnectionArguments } from './connection-version.mjs'
 import { PLUGIN_ID } from './agent-identity.mjs'
+import { boundedRequestTimeout, hookRequestDeadline } from './hook-limits.mjs'
+
+/**
+ * When this process is a Claude Code hook, the time by which every DevSpec request
+ * it makes gives up, so the hook can record the outcome and exit before Claude Code
+ * kills it (item 10a04957, hook-limits.mjs). Null for anything else (the poller, a
+ * slash command), whose requests keep the timeouts their callers chose.
+ */
+const HOOK_REQUEST_DEADLINE = hookRequestDeadline()
 
 /**
  * Every request this plugin's scripts make says which plugin and version made it
@@ -105,6 +114,7 @@ export async function mcpRequest({
   timeoutMs = 0,
   isAlive = null,
   aliveCheckMs = 2_000,
+  hookDeadline = HOOK_REQUEST_DEADLINE,
 }) {
   const body = {
     jsonrpc: '2.0',
@@ -117,11 +127,12 @@ export async function mcpRequest({
   let abortCode = null
   let timeoutTimer = null
   let aliveTimer = null
-  if (timeoutMs > 0) {
+  const effectiveTimeoutMs = boundedRequestTimeout(timeoutMs, hookDeadline)
+  if (effectiveTimeoutMs > 0) {
     timeoutTimer = setTimeout(() => {
       abortCode = 'timeout'
       controller.abort()
-    }, timeoutMs)
+    }, effectiveTimeoutMs)
     if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref()
   }
   if (typeof isAlive === 'function') {
@@ -141,6 +152,7 @@ export async function mcpRequest({
   }
 
   let res
+  let text
   try {
     res = await fetch(mcpUrl, {
       method: 'POST',
@@ -156,14 +168,18 @@ export async function mcpRequest({
       body: JSON.stringify(body),
       signal: controller.signal,
     })
+    // The body is read under the same timeout: a server that sends its headers and
+    // then stalls must not hold the request past its deadline either.
+    text = await res.text()
   } catch (e) {
     if (abortCode) {
       const err = new Error(`MCP request ${method} aborted: ${abortCode}`)
       err.code = abortCode
       throw err
     }
-    // fetch threw before any response: DNS, refused, reset, TLS, no network. The server
-    // never saw the request, so this is no verdict on it. Marked so a caller can tell it
+    // fetch threw before any response, or the response broke off while being read:
+    // DNS, refused, reset, TLS, no network. No answer arrived, so this is no verdict
+    // on the request. Marked so a caller can tell it
     // from a refusal — without the mark it has no status and read as final, which put an
     // agent started on an offline laptop to sleep for the whole session (item fa9b809b).
     const err = e instanceof Error ? e : new Error(String(e))
@@ -174,7 +190,6 @@ export async function mcpRequest({
     if (aliveTimer) clearInterval(aliveTimer)
   }
 
-  const text = await res.text()
   if (!res.ok) {
     // Message text is deliberately unchanged — logs and existing matching read it.
     // The structure goes alongside it so callers stop parsing prose (item 1f0e1e3b).
@@ -226,6 +241,7 @@ export async function mcpToolsCall({
   timeoutMs = 0,
   isAlive = null,
   aliveCheckMs = 2_000,
+  hookDeadline = HOOK_REQUEST_DEADLINE,
 }) {
   const result = await mcpRequest({
     mcpUrl,
@@ -236,6 +252,7 @@ export async function mcpToolsCall({
     timeoutMs,
     isAlive,
     aliveCheckMs,
+    hookDeadline,
   })
   if (typeof onResultMeta === 'function' && result?._meta) onResultMeta(result._meta)
 

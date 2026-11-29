@@ -214,3 +214,12 @@ test('takes the reply out of a saved file in either form it is saved in', () => 
   assert.equal(savedReplyText('not json'), 'not json')
   assert.deepEqual(workChange(claimCall(savedReplyText(JSON.stringify([{ type: 'text', text: reply }])), BIG_TASK, false)), { add: BIG_TASK })
 })
+
+test('the line names the task for a claim whose reply came back as a size notice', async () => {
+  const { activityLabel, emptyTracker } = await import('./terminal-activity.mjs')
+  const roomTurn = { startedAt: 1, held: false, subject: { kind: 'command', id: '5b6c7d8e-9f01-4234-8567-89abcdef0123' }, ownWork: false }
+  // Before: the notice was read as no claim, so the room message showed.
+  assert.equal(activityLabel({ turn: roomTurn, tracker: emptyTracker(), work: [] }), 'Answering a room message')
+  const change = workChange(claimCall(NEW_NOTICE))
+  assert.equal(activityLabel({ turn: roomTurn, tracker: emptyTracker(), work: [change.add] }), 'Implementing a task')
+})

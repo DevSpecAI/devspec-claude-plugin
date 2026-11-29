@@ -13,6 +13,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { HOOK_LIMITS as TABLE, hookLimitMs } from './hook-limit-table.mjs'
 import { boundedRequestTimeout, HOOK_EXIT_MARGIN_MS, HOOK_LIMITS, hookKey, hookRequestDeadline } from './hook-limits.mjs'
 import { mcpToolsCall } from './mcp-call.mjs'
 
@@ -67,6 +68,46 @@ describe('HOOK_LIMITS — one limit per hook command, never longer than hooks.js
   it('gives anything that is not a hook (the poller, a slash command) no deadline', () => {
     assert.equal(hookRequestDeadline({ argv: ['node', '/x/devspec-remote-poll.mjs', '--connection-id', 'c'], startedAt: 0 }), null)
     assert.equal(hookRequestDeadline({ argv: ['node', '/x/devspec-login.mjs'], startedAt: 0 }), null)
+  })
+})
+
+describe('the hooks module takes every run limit from the one table', () => {
+  const moduleDir = path.join(here, '..')
+  const moduleFiles = fs.readdirSync(moduleDir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
+
+  it('is the same table hook-limits.mjs uses', () => {
+    assert.equal(HOOK_LIMITS, TABLE)
+  })
+
+  it('states no run timeout as a number of its own', () => {
+    const bare = []
+    for (const file of moduleFiles) {
+      const lines = fs.readFileSync(path.join(moduleDir, file), 'utf8').split('\n')
+      lines.forEach((line, i) => {
+        // A toast's display time is not a run limit.
+        if (/timeoutMs:\s*[\d_]+/.test(line) && !/\.ui\.toast\(/.test(line)) bare.push(`${file}:${i + 1}: ${line.trim()}`)
+      })
+    }
+    assert.deepEqual(bare, [])
+  })
+
+  it('names only limits the table has, for scripts it really runs', () => {
+    const problems = []
+    for (const file of moduleFiles) {
+      const text = fs.readFileSync(path.join(moduleDir, file), 'utf8')
+      for (const m of text.matchAll(/hookLimitMs\('([^']+)'\)/g)) {
+        if (!Object.hasOwn(TABLE, m[1])) problems.push(`${file}: no limit for ${m[1]}`)
+        const [script, mode] = m[1].split(' ')
+        const runs = new RegExp(`scripts/${script.replace('.', '\\.')}\`${mode ? `, '${mode}'` : ''}`)
+        if (!runs.test(text)) problems.push(`${file}: names ${m[1]} but does not run it`)
+      }
+    }
+    assert.deepEqual(problems, [])
+  })
+
+  it('refuses a command the table does not know, instead of running it with no limit', () => {
+    assert.equal(hookLimitMs('devspec-control.mjs ack'), 15_000)
+    assert.throws(() => hookLimitMs(''), /No hook limit/)
   })
 })
 

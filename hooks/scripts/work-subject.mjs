@@ -128,6 +128,63 @@ export function workSubjectKey(value) {
   return normalized ? JSON.stringify(normalized) : 'null'
 }
 
+/**
+ * What an automation run's dispatch does to the turn marker (item 26eaa2c9): the
+ * arguments for `writeTurnMarker`, or null to leave the marker exactly as it is.
+ *
+ * A dispatch is not the agent starting the run. While a turn is live (a room
+ * command, a typed prompt), the dispatch only queues the run: the turn keeps its
+ * own subject, so DevSpec, the status line and the turn's Activity keep naming the
+ * work actually under way. The run's subject takes over when its own turn starts
+ * (the prompt hook reads it off the wake). With nothing live the dispatch starts the
+ * turn, as before. A dispatch that names no run never writes a subject, so it can
+ * never clear one.
+ *
+ * @param {{ turnLive: boolean, runSubject: object|null }} input
+ * @returns {{ workSubject?: object }|null}
+ */
+export function automationDispatchTurnUpdate({ turnLive, runSubject }) {
+  if (turnLive) return null
+  const subject = normalizeWorkSubject(runSubject)
+  return subject ? { workSubject: subject } : {}
+}
+
+/** The `attempt_id` a `report_pickup` answer names, raw or wrapped as MCP content, or null. */
+export function extractPickupAttemptId(res) {
+  if (!res || typeof res !== 'object') return null
+  if (typeof res.attempt_id === 'string' && res.attempt_id.trim()) return res.attempt_id.trim()
+  const text = res?.content?.[0]?.text ?? res?.result?.content?.[0]?.text
+  if (typeof text === 'string') {
+    try {
+      const parsed = JSON.parse(text)
+      if (typeof parsed?.attempt_id === 'string' && parsed.attempt_id.trim()) return parsed.attempt_id.trim()
+    } catch {
+      /* ignore */
+    }
+  }
+  return null
+}
+
+/**
+ * The turn marker once a pickup's answer has arrived, or null to leave it as it is
+ * (item 108c4d26).
+ *
+ * The answer can arrive after the turn it was sent for has ended, and after a newer
+ * turn has started. Only the same turn (same start time) still doing the same work
+ * (same subject) takes the pickup: an ended turn is not brought back, and a newer
+ * turn never gets an older turn's work identity. Everything else on the marker
+ * (held, ownWork, …) is kept as it is.
+ *
+ * @param {object|null} current  the marker on disk now, or null when there is none
+ * @param {{ startedAt: number, subject: object, attemptId: string|null }} pickup
+ */
+export function markerAfterPickup(current, { startedAt, subject, attemptId }) {
+  if (!current || typeof current !== 'object' || typeof current.startedAt !== 'number') return null
+  if (current.startedAt !== startedAt) return null
+  if (workSubjectKey(current.workSubject) !== workSubjectKey(subject)) return null
+  return { ...current, pickedUp: true, ...(attemptId ? { workSubjectAttemptId: attemptId } : {}) }
+}
+
 /** Build the exact `work_subject` for a DevSpec notice object. */
 export function noticeWorkSubject(notice) {
   if (!notice || typeof notice !== 'object') return null

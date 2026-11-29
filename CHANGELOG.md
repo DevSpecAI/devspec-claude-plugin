@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.60.16 - 2026-11-29
+
+- **An automation that arrives while Claude is answering a room message no longer takes over what Claude says it's doing.** DevSpec and the line under the prompt keep naming the room message, and the turn's Activity stays with it. The automation takes over when Claude actually starts on it. An automation that arrives without naming its run never clears what Claude was doing.
+
+## 0.60.15 - 2026-11-29
+
+- **A finished turn can no longer come back as Working.** If a turn ended while Claude Code was still waiting for DevSpec to confirm it had picked up a check, a notice or an automation, the late confirmation brought the finished turn back. DevSpec then showed the agent Working on old work, and the line under the prompt showed it too, for up to a day. The confirmation now only updates the turn it was sent for, and only while that turn is still going.
+
 ## 0.60.14 - 2026-11-29
 
 - **The room shows Claude as Working while helpers it restarted are still going.** When Claude restarts a helper agent, or sends a message to one that is still running, the room keeps showing Working until that helper finishes, even after the turn that restarted it has ended. Until now only helpers started fresh counted, so after a usage limit Claude could restart its helpers and show as Idle for hours while they worked.

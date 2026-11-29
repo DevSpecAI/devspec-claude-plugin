@@ -22,6 +22,7 @@
  */
 import type { Hook } from 'claude-code'
 
+import { hookLimitMs } from './scripts/hook-limit-table.mjs'
 import { boundConnectionId } from './scripts/terminal-status.mjs'
 
 type Api = Parameters<Hook<'prompt.submit'>>[0]
@@ -44,7 +45,7 @@ export async function mirrorPrompt($: Api, e: Submitted): Promise<void> {
           // what it carries then joins that turn (item 7a4d04fd).
           turn_id: e.turnId ?? null,
         }),
-        timeoutMs: 30_000,
+        timeoutMs: hookLimitMs('mirror-turn.mjs user_prompt'),
       })
     }
   } catch {

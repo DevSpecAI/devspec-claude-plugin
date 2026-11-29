@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.21 - 2026-11-29
+
+- **The line under the prompt says Claude is implementing a task even when DevSpec's reply to taking it was very large.** That reply often carries the task, the project's rules and every decision that applies, and Claude Code hands such a big reply back only as a note pointing to a saved file. The line missed the claim and kept saying "Answering a room message" while DevSpec showed the task being implemented. It now reads the saved reply, so it shows the task's name, and falls back to the task Claude asked for if the file can't be read.
+
 ## 0.60.20 - 2026-11-29
 
 - **The DevSpec connection's log on your computer stays small.** When DevSpec kept turning down the same background report, the plugin wrote the full message into its log every 25 seconds for as long as the connection ran, and the log was never trimmed. It now writes the message once, then a short line every quarter hour saying it is still happening and how many times, and the log is trimmed to its newest part once it passes 5 MB.

@@ -38,6 +38,8 @@ import {
   readConnectionView,
   transitionToast,
   workChange,
+  oversizedResultFile,
+  savedReplyText,
 } from './scripts/terminal-status.mjs'
 import {
   activityLabel,
@@ -137,11 +139,25 @@ export const register: Register = (on) => {
   on('tool.call', { tool: /^mcp__(?:plugin_devspec_)?devspec__/ }, async ($, e, next) => {
     const ran = await next(e)
     if (devspecVerb(e.tool) === null || ran.deny !== undefined) return ran
+    // A reply too large to hand back whole reaches us as a notice naming the file
+    // Claude Code saved it to (item d38bcc78). The saved reply is DevSpec's answer,
+    // so it is read in the notice's place; if it cannot be read, the notice itself
+    // still counts the claim by the task the agent named (workChange).
+    let resultText = ran.text
+    let isError = ran.isError === true
+    const savedFile = oversizedResultFile(ran.text, await $.session.id())
+    if (savedFile) {
+      const saved = await $.fs.read(savedFile).then((text) => String(text), () => null)
+      if (saved !== null) {
+        resultText = savedReplyText(saved)
+        isError = false
+      }
+    }
     const call = {
       tool: e.tool,
       input: e,
-      resultText: ran.text,
-      isError: ran.isError === true,
+      resultText,
+      isError,
     }
     const change = workChange(call)
     if (change) work = applyWorkChange(work, change)

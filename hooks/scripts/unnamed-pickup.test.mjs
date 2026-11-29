@@ -538,6 +538,15 @@ describe('real poller unnamed pickup with a waiting room command (item 2145bd84)
       const busyAfterStop = stub.standIn.calls.slice(callsAtStop).filter((c) => c.name === 'poll_connection' && c.args.busy === true)
       assert.deepEqual(busyAfterStop, [], 'a turn that already ended was reported busy again')
       assert.equal(poller.readMarker(), null, 'the ended turn stays ended')
+      // The late pickup opened work on DevSpec after Stop had completed the turn:
+      // the poller closes exactly that work as soon as the answer arrives.
+      const opened = stub.standIn.attempts.filter((a) => a.workSubject?.kind === 'terminal' && String(a.id).startsWith('sourceless-'))
+      assert.equal(opened.length, 1, 'the late pickup opened one piece of work')
+      assert.deepEqual(
+        stub.standIn.completes().filter((c) => c.args.attempt_id === opened[0].id).map((c) => c.args),
+        [{ connection_id: CONNECTION, attempt_id: opened[0].id, reason: 'turn_ended_during_pickup' }],
+      )
+      assert.deepEqual(stub.standIn.attempts.filter((a) => a.phase === 'working'), [], 'nothing is left Working on DevSpec')
     } finally {
       poller.stop()
       await stub.close()

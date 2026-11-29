@@ -209,13 +209,86 @@ export function devspecVerb(toolName) {
 }
 
 /**
+ * Claude Code's notice in place of a tool result too large to hand back whole
+ * (item d38bcc78). Two forms have been seen on 2.1.x:
+ *
+ *   Error: result (104,270 characters across 1,420 lines) exceeds maximum allowed
+ *   tokens. Output has been saved to /…/<conversation>/tool-results/mcp-…-<ms>.txt.
+ *
+ *   <persisted-output> Output too large (53.7KB). Full output saved to:
+ *   /…/<conversation>/tool-results/toolu_….json
+ *
+ * It is the host's word about the reply's size, never DevSpec's about the call, so it
+ * is neither a refusal nor an error, though the first form begins "Error:". A claim's
+ * reply is often this large: it carries the task, the project's rules and every
+ * decision and document that applies.
+ */
+const OVERSIZE_NOTICE_RE = /exceeds maximum allowed tokens|Output too large/i
+const SAVED_TO_RES = [/Output has been saved to (.+?)\.(?:\r?\n|$)/, /Full output saved to:\s*(\S+)/]
+
+export function isOversizeNotice(text) {
+  return typeof text === 'string' && OVERSIZE_NOTICE_RE.test(text)
+}
+
+/**
+ * The file a size notice names, only where Claude Code saves this conversation's
+ * results (`<…>/<conversation>/tool-results/<file>`), or null. Anything else is not
+ * read. The same rule commit-provenance.mjs applies, without Node's path module so
+ * the hooks module can import it.
+ */
+export function oversizedResultFile(text, conversationId) {
+  if (!isOversizeNotice(text) || typeof conversationId !== 'string' || !conversationId) return null
+  for (const re of SAVED_TO_RES) {
+    const match = re.exec(text)
+    if (!match) continue
+    const file = match[1].trim()
+    const absolute = file.startsWith('/') || /^[A-Za-z]:[\\/]/.test(file)
+    const parts = file.split(/[\\/]/)
+    if (!absolute || parts.includes('..') || parts.length < 3) return null
+    if (parts.at(-2) !== 'tool-results' || parts.at(-3) !== conversationId) return null
+    return file
+  }
+  return null
+}
+
+/**
+ * The reply text inside a file Claude Code saved a large result to. It is saved
+ * either as the reply itself or as its content blocks (`[{ "type": "text", "text":
+ * "<the reply>" }]`); the reply is returned either way, unchanged otherwise.
+ */
+export function savedReplyText(saved) {
+  let parsed = null
+  try {
+    parsed = JSON.parse(saved)
+  } catch {
+    return saved
+  }
+  if (Array.isArray(parsed)) {
+    const text = parsed.find((block) => block && block.type === 'text' && typeof block.text === 'string')?.text
+    if (typeof text === 'string') return text
+  }
+  return saved
+}
+
+/**
  * How a finished tool call changes the items this conversation holds claimed:
  * `{ add: id }`, `{ remove: id }`, or null. Only a call DevSpec answered without
  * an error counts, so a refused claim never shows as work in hand.
+ *
+ * A reply Claude Code was given only as a size notice (`isOversizeNotice`) was not a
+ * refusal: DevSpec answered, at length. When the full reply could not be read in its
+ * place, the claim is the task the agent asked for by its full id (item d38bcc78),
+ * the same fallback the commit tagger uses. A task asked for by short code is not
+ * guessed.
  */
 export function workChange({ tool, input, resultText, isError }) {
   const verb = devspecVerb(tool)
   if (verb !== CLAIM_VERB && !RELEASE_VERBS.has(verb)) return null
+  if (isOversizeNotice(resultText)) {
+    const requested = typeof input?.task_id === 'string' ? input.task_id.toLowerCase() : null
+    if (!requested || !UUID_RE.test(requested)) return null
+    return verb === CLAIM_VERB ? { add: requested } : { remove: requested }
+  }
   if (isError === true) return null
   const answer = parseJson(resultText)
   if (!answer || answer.error || answer.success === false || answer.ok === false) return null

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.60.21 - 2026-11-29
+
+- **The line under the prompt says Claude is implementing a task even when DevSpec's reply to taking it was very large.** That reply often carries the task, the project's rules and every decision that applies, and Claude Code hands such a big reply back only as a note pointing to a saved file. The line missed the claim and kept saying "Answering a room message" while DevSpec showed the task being implemented. It now reads the saved reply, so it shows the task's name, and falls back to the task Claude asked for if the file can't be read.
+
+## 0.60.20 - 2026-11-29
+
+- **The DevSpec connection's log on your computer stays small.** When DevSpec kept turning down the same background report, the plugin wrote the full message into its log every 25 seconds for as long as the connection ran, and the log was never trimmed. It now writes the message once, then a short line every quarter hour saying it is still happening and how many times, and the log is trimmed to its newest part once it passes 5 MB.
+- **You can see what DevSpec is still turning down.** The connection's status (`remote-control-state.mjs status`) now lists any standing refusals, in full.
+
+## 0.60.19 - 2026-11-29
+
+- **A prompt typed into a Claude Code terminal connected to DevSpec without a room starts sooner.** It no longer waits for an extra DevSpec call before Claude sees it. DevSpec still shows the agent Working on it straight away, and the plugin reports the prompt's work to DevSpec in the background. A quick answer that finishes before DevSpec has replied to that report is not shown as Working again afterwards.
+
 ## 0.60.18 - 2026-11-29
 
 - **When DevSpec is slow to answer, Claude Code's plugin no longer loses what it was reporting.** Claude Code stops each plugin step after a few seconds. Some steps, such as the ones that report a helper agent finishing or a background job starting, waited exactly that long for DevSpec, so a slow answer got the step stopped before it could note the failure or tidy up. Every request DevSpec is sent from one of these steps now gives up with a couple of seconds to spare, however many requests the step makes.

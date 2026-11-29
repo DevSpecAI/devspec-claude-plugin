@@ -98,6 +98,7 @@ import { attachmentFromPoll } from './local-turn.mjs'
 import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liveness.mjs'
 import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
+import { createRefusalLogger, trimLogFile } from './poll-log.mjs'
 import {
   automationDispatchTurnUpdate,
   extractKeepaliveErrorRefusal,
@@ -1444,6 +1445,9 @@ const ACTIVITY_VERB_TOOL = {
   complete: 'report_complete',
 }
 
+/** This poller's one tracker of refusals that keep repeating (poll-log.mjs, item 8c3cba6a). */
+const REFUSAL_LOG = createRefusalLogger()
+
 export function keepaliveRefusalPath(connectionId, dir = CONNECTIONS_DIR) {
   return path.join(dir, `${connectionId}.keepalive-refusal.json`)
 }
@@ -1463,15 +1467,20 @@ export function handleKeepaliveResponse(
     verb = 'keepalive',
     log = (line) => process.stderr.write(line),
     onRefusal = null,
+    refusals = REFUSAL_LOG,
   } = {},
 ) {
   const parsed = parseKeepaliveRefusal(response)
   if (parsed.refused) {
+    // The whole structured refusal is logged when it is new or changed; an
+    // unchanged repeat is counted and mentioned at an interval (poll-log.mjs).
+    for (const line of refusals.observe(verb, `(report_keepalive) ${formatKeepaliveRefusal(parsed.refusal)}`)) log(line)
     if (connectionId) {
       try {
         writePrivateJson(keepaliveRefusalPath(connectionId, dir), {
           recorded_at: new Date().toISOString(),
           verb,
+          repeats: refusals.count(verb),
           refusal: parsed.refusal,
         })
       } catch {
@@ -1479,11 +1488,9 @@ export function handleKeepaliveResponse(
       }
     }
     if (typeof onRefusal === 'function') onRefusal(parsed.refusal)
-    log(
-      `devspec-remote-poll: activity verb ${verb} (report_keepalive) lease not renewed: ${formatKeepaliveRefusal(parsed.refusal)}\n`,
-    )
     return { renewed: false, refusal: parsed.refusal }
   }
+  for (const line of refusals.observe(verb, null)) log(line)
   if (connectionId) {
     try {
       fs.rmSync(keepaliveRefusalPath(connectionId, dir), { force: true })
@@ -2117,13 +2124,28 @@ async function main() {
           timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
         lastTurnPickedUpStartedAt = marker?.startedAt ?? null
+        const attemptId = extractPickupAttemptId(pickupRes)
         // Only the turn this pickup was for, and only while it lasts (item 108c4d26).
         if (typeof marker?.startedAt === 'number') {
           recordPickupOnTurnMarker(turnMarkerPath(connectionId), {
             startedAt: marker.startedAt,
             subject,
-            attemptId: extractPickupAttemptId(pickupRes),
+            attemptId,
           })
+        }
+        // The turn ended while DevSpec was answering (item b512e247): its Stop
+        // completed the turn before this pickup landed, so the pickup opened work
+        // nobody is doing. Close exactly that work now, by the id DevSpec returned,
+        // rather than leaving the room on Working until the next pass. Only when no
+        // turn is live at all: a newer turn's own completion covers anything else.
+        if (attemptId && !readTurnMarker(connectionId)) {
+          await mcpToolsCall({
+            mcpUrl,
+            token,
+            name: ACTIVITY_VERB_TOOL.complete,
+            arguments: { connection_id: connectionId, attempt_id: attemptId, reason: 'turn_ended_during_pickup' },
+            timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+          }).catch((e) => activityVerbFailed('complete', ACTIVITY_VERB_TOOL.complete, e, { marker }))
         }
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })
@@ -3138,6 +3160,8 @@ async function main() {
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    // This poller's own log, held to its size limit as it runs (poll-log.mjs).
+    trimLogFile(path.join(CONNECTIONS_DIR, `${connectionId}.poll.log`))
     if (
       !needsSeed &&
       !catchUpCursor &&
@@ -3226,10 +3250,27 @@ async function main() {
     // Agent-authoritative "working": re-assert busy while the turn is live. Live is what
     // Claude Code shows (held for this command's own background work, or a tool call
     // recently), never a clock from pickup (turn-liveness.mjs, item 9e8dda57).
-    const marker = readTurnMarker(connectionId)
-    const turnActive = turnIsLive(marker, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+    const readTurn = () => {
+      const m = readTurnMarker(connectionId)
+      const active = turnIsLive(m, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+      return { marker: m, turnActive: active, progressMarker: active ? readTurnProgressMarker(connectionId, m, CONNECTIONS_DIR) : null }
+    }
+    const before = readTurn()
+
+    // Emit the connection activity verb off the turn-active transition (pickup /
+    // keepalive / complete, item 71a8b201, 2145bd84). Best-effort inside
+    // emitActivityVerb — a failed verb never breaks the loop.
+    const verb = verbForTurnTransition(prevTurnActive, before.turnActive)
+    await emitActivityVerb(verb, { marker: before.marker, progressMarker: before.progressMarker })
+    prevTurnActive = before.turnActive
+
+    // What the held poll asserts is read AFTER the verb (item b512e247). A pickup can
+    // wait seconds on DevSpec, and the turn may end meanwhile: a typed prompt's Stop
+    // no longer waits for its pickup, so asserting busy from the read taken before
+    // it reported a turn that had already stopped as Working again. A turn that
+    // ended meanwhile still gets its completion on the next lap (prevTurnActive).
+    const { marker, turnActive, progressMarker } = verb ? readTurn() : before
     const currentWorkSubject = turnActive ? normalizeWorkSubject(marker?.workSubject) : null
-    const progressMarker = turnActive ? readTurnProgressMarker(connectionId, marker, CONNECTIONS_DIR) : null
     let busyArg = null
     if (turnActive) busyArg = true
     else if (lastBusySent === true) busyArg = false
@@ -3243,12 +3284,6 @@ async function main() {
       includeWorkSubject = true
       workSubjectArg = null
     }
-
-    // Emit the connection activity verb off the turn-active transition (pickup /
-    // keepalive / complete, item 71a8b201, 2145bd84). Best-effort inside
-    // emitActivityVerb — a failed verb never breaks the loop.
-    await emitActivityVerb(verbForTurnTransition(prevTurnActive, turnActive), { marker, progressMarker })
-    prevTurnActive = turnActive
 
     // Cadence from connection STATE — with long-poll this picks the HOLD LENGTH,
     // not a gap. Both tiers deliver instantly; check_tier is 'responsive' either way

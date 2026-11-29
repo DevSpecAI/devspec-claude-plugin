@@ -101,7 +101,6 @@ import {
 } from './turn-commands.mjs'
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
 import {
-  extractPickupAttemptId,
   extractWakeWorkSubject,
   formatKeepaliveRefusal,
   normalizeWorkSubject,
@@ -1487,14 +1486,13 @@ async function main() {
   try {
     let promptWorkSubject = undefined
     let promptPickedUp = undefined
-    let promptWorkSubjectAttemptId = undefined
     let promptOwnWork = false
 
     // A prompt typed at this terminal opens the owner's own turn, admitted with the
     // connection capability BEFORE the model starts, so every write it makes names
-    // the owner as the person who asked (item 718825fc, local-turn.mjs). When
-    // sessionless/unattached, open a source-less terminal attempt explicitly via
-    // `work_subject: { kind: 'terminal' }` (item 2145bd84).
+    // the owner as the person who asked (item 718825fc, local-turn.mjs). With no
+    // room it is a `work_subject: { kind: 'terminal' }` turn (item 2145bd84), picked
+    // up by the poller (item b512e247).
     if (fromAPerson && connectionId && text && String(text).trim()) {
       promptWorkSubject = { kind: 'terminal' }
       if (sessionId) {
@@ -1549,21 +1547,12 @@ async function main() {
             }
           }
         }
-      } else {
-        try {
-          const pickupRes = await mcpToolsCall({
-            mcpUrl,
-            token,
-            name: 'report_pickup',
-            arguments: { connection_id: connectionId, work_subject: { kind: 'terminal' } },
-            timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
-          })
-          promptPickedUp = true
-          promptWorkSubjectAttemptId = extractPickupAttemptId(pickupRes) || undefined
-        } catch {
-          /* non-fatal — heartbeat_connection below still reports busy + work_subject */
-        }
       }
+      // With no room, the prompt is not held for a pickup report (item b512e247). The
+      // marker below records the terminal turn as not yet picked up, and the poller
+      // sends that report itself, off the prompt's path, recording its answer only
+      // on this turn (devspec-remote-poll.mjs recordPickupOnTurnMarker). The busy
+      // heartbeat below already shows the agent Working in the meantime.
     }
 
     // A DevSpec room command or non-command wake Claude Code is handing the model now.
@@ -1670,7 +1659,6 @@ async function main() {
                 workSubject: promptWorkSubject,
                 pickedUp: promptPickedUp,
                 ownWork: promptOwnWork,
-                ...(promptWorkSubjectAttemptId ? { workSubjectAttemptId: promptWorkSubjectAttemptId } : {}),
               }
             : {}),
         })

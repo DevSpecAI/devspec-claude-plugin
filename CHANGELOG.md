@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.17 - 2026-11-29
+
+- **The line under the prompt stops saying Claude is handling a notice once it has dealt with it.** DevSpec asks Claude to settle most notices quietly, without replying in the room, so the notice's label used to stay up for the rest of the turn. Now it goes back to what Claude is actually doing as soon as Claude acts on the notice, and a notice that needs nothing doesn't take over the line at all. A turn that a notice started still shows that notice while Claude handles it.
+
 ## 0.60.16 - 2026-11-29
 
 - **An automation that arrives while Claude is answering a room message no longer takes over what Claude says it's doing.** DevSpec and the line under the prompt keep naming the room message, and the turn's Activity stays with it. The automation takes over when Claude actually starts on it. An automation that arrives without naming its run never clears what Claude was doing.

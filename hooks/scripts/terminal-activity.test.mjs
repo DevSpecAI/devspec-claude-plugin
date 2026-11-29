@@ -295,3 +295,46 @@ test('reads the own-work flag off the turn marker', async () => {
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+// Item b517f4ce: DevSpec asks agents to settle most notices quietly, with no room
+// reply, so a notice taken mid-turn must give way once the agent has acted on it.
+test('a notice settled quietly mid-turn gives way to the turn\'s own work at the next repaint', () => {
+  const room = turn('command', MESSAGE_ID)
+  let tracker = observeWake(emptyTracker(), JSON.stringify({ type: 'system_notice', kind: 'server_notice', notice_id: NOTICE_ID, topic: 'coherence_finding' }), T0 + 20)
+  assert.equal(activityLabel({ turn: room, tracker }), 'Handling check finding')
+  // Reading what the notice is about is not dealing with it.
+  tracker = observeToolCall(tracker, call('get_task', { task_id: TASK_ID }, { id: TASK_ID }), T0 + 25)
+  assert.equal(activityLabel({ turn: room, tracker }), 'Handling check finding')
+  // The agent settles the flag, with no room reply: back to the room message.
+  tracker = observeToolCall(tracker, call('resolve_task_flag', { task_id: TASK_ID }, { outcome: 'committed' }), T0 + 30)
+  assert.equal(activityLabel({ turn: room, tracker }), 'Answering a room message')
+  // A refused write settles nothing.
+  const refused = observeToolCall(
+    observeWake(emptyTracker(), JSON.stringify({ type: 'system_notice', kind: 'server_notice', notice_id: NOTICE_ID, topic: 'coherence_finding' }), T0 + 20),
+    call('resolve_task_flag', { task_id: TASK_ID }, 'Not your flag.', true),
+    T0 + 30,
+  )
+  assert.equal(activityLabel({ turn: room, tracker: refused }), 'Handling check finding')
+})
+
+test('a for-the-record notice taken mid-turn needs nothing, so it never takes the line', () => {
+  const room = turn('command', MESSAGE_ID)
+  const tracker = observeWake(emptyTracker(), JSON.stringify({ type: 'system_notice', kind: 'server_notice', notice_id: NOTICE_ID, topic: 'pr_check_failed', audience: 'for_the_record', summary: 'A check failed on PR #74.' }), T0 + 20)
+  assert.equal(activityLabel({ turn: room, tracker }), 'Answering a room message')
+})
+
+test('a turn a notice started keeps the notice\'s label while it handles it, writes and all', () => {
+  const noticeTurn = turn('server_notice', NOTICE_ID)
+  let tracker = observeWake(emptyTracker(), JSON.stringify({ type: 'system_notice', kind: 'server_notice', notice_id: NOTICE_ID, topic: 'pr_check_failed', summary: 'PR #412 failed' }), T0 - 5)
+  tracker = observeToolCall(tracker, call('add_commit_reference', { task_id: TASK_ID }, { outcome: 'committed' }), T0 + 30)
+  assert.equal(activityLabel({ turn: noticeTurn, tracker }), 'Fixing broken PR #412')
+})
+
+test('a write made before a notice arrived never clears that newer notice', () => {
+  const room = turn('command', MESSAGE_ID)
+  let tracker = observeToolCall(emptyTracker(), call('resolve_task_flag', { task_id: TASK_ID }, { outcome: 'committed' }), T0 + 10)
+  tracker = observeWake(tracker, JSON.stringify({ type: 'system_notice', kind: 'server_notice', notice_id: NOTICE_ID, topic: 'deploy_failed' }), T0 + 20)
+  assert.equal(activityLabel({ turn: room, tracker }), 'Fixing failed deployment')
+  // And the tracker keeps what it knows about writes across repaints.
+  assert.equal(pruneTracker(tracker, { turn: room }).lastWriteAt, T0 + 10)
+})

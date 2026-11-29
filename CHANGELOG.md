@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.13 - 2026-11-29
+
+Dependency updates follow DevSpec's current rules. When Claude Code reviews a dependency update, such as a Dependabot or Renovate pull request, or checks one on the live site after it deploys, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.
+
 ## 0.60.12 - 2026-11-29
 
 Room messages arrive even when optional reference data is unreadable. Related rooms appear once in the room file with their optional match reason.

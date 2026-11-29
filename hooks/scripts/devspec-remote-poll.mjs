@@ -3226,10 +3226,27 @@ async function main() {
     // Agent-authoritative "working": re-assert busy while the turn is live. Live is what
     // Claude Code shows (held for this command's own background work, or a tool call
     // recently), never a clock from pickup (turn-liveness.mjs, item 9e8dda57).
-    const marker = readTurnMarker(connectionId)
-    const turnActive = turnIsLive(marker, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+    const readTurn = () => {
+      const m = readTurnMarker(connectionId)
+      const active = turnIsLive(m, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+      return { marker: m, turnActive: active, progressMarker: active ? readTurnProgressMarker(connectionId, m, CONNECTIONS_DIR) : null }
+    }
+    const before = readTurn()
+
+    // Emit the connection activity verb off the turn-active transition (pickup /
+    // keepalive / complete, item 71a8b201, 2145bd84). Best-effort inside
+    // emitActivityVerb — a failed verb never breaks the loop.
+    const verb = verbForTurnTransition(prevTurnActive, before.turnActive)
+    await emitActivityVerb(verb, { marker: before.marker, progressMarker: before.progressMarker })
+    prevTurnActive = before.turnActive
+
+    // What the held poll asserts is read AFTER the verb (item b512e247). A pickup can
+    // wait seconds on DevSpec, and the turn may end meanwhile: a typed prompt's Stop
+    // no longer waits for its pickup, so asserting busy from the read taken before
+    // it reported a turn that had already stopped as Working again. A turn that
+    // ended meanwhile still gets its completion on the next lap (prevTurnActive).
+    const { marker, turnActive, progressMarker } = verb ? readTurn() : before
     const currentWorkSubject = turnActive ? normalizeWorkSubject(marker?.workSubject) : null
-    const progressMarker = turnActive ? readTurnProgressMarker(connectionId, marker, CONNECTIONS_DIR) : null
     let busyArg = null
     if (turnActive) busyArg = true
     else if (lastBusySent === true) busyArg = false
@@ -3243,12 +3260,6 @@ async function main() {
       includeWorkSubject = true
       workSubjectArg = null
     }
-
-    // Emit the connection activity verb off the turn-active transition (pickup /
-    // keepalive / complete, item 71a8b201, 2145bd84). Best-effort inside
-    // emitActivityVerb — a failed verb never breaks the loop.
-    await emitActivityVerb(verbForTurnTransition(prevTurnActive, turnActive), { marker, progressMarker })
-    prevTurnActive = turnActive
 
     // Cadence from connection STATE — with long-poll this picks the HOLD LENGTH,
     // not a gap. Both tiers deliver instantly; check_tier is 'responsive' either way

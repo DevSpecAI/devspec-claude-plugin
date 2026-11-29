@@ -2,7 +2,7 @@
 
 ## 0.60.19 - 2026-11-29
 
-- **A prompt typed into a Claude Code terminal connected to DevSpec without a room starts sooner.** It no longer waits for an extra DevSpec call before Claude sees it. DevSpec still shows the agent Working on it straight away, and the plugin reports the prompt's work to DevSpec in the background.
+- **A prompt typed into a Claude Code terminal connected to DevSpec without a room starts sooner.** It no longer waits for an extra DevSpec call before Claude sees it. DevSpec still shows the agent Working on it straight away, and the plugin reports the prompt's work to DevSpec in the background. A quick answer that finishes before DevSpec has replied to that report is not shown as Working again afterwards.
 
 ## 0.60.18 - 2026-11-29
 

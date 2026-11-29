@@ -235,6 +235,11 @@ async function startStub(pollResponder, options = {}) {
         await new Promise((r) => setTimeout(r, 40))
         result = text(pollResponder(pollCount, args))
       } else {
+        if (name === 'report_pickup' && args.work_subject?.kind === 'terminal' && options.terminalPickupDelayMs) {
+          // A slow DevSpec: the answer comes back after the turn may have ended.
+          standIn.terminalPickupArrivedAt = standIn.calls.length
+          await new Promise((r) => setTimeout(r, options.terminalPickupDelayMs))
+        }
         const out = standIn.handleCall(name, args)
         result = out?.isError ? out : text(out)
       }
@@ -509,6 +514,30 @@ describe('real poller unnamed pickup with a waiting room command (item 2145bd84)
       const terminalPickups = stub.standIn.pickups().filter((c) => c.args.work_subject?.kind === 'terminal')
       assert.equal(terminalPickups.length, 1)
       assert.deepEqual(terminalPickups[0].args, { connection_id: CONNECTION, work_subject: { kind: 'terminal' } })
+    } finally {
+      poller.stop()
+      await stub.close()
+    }
+  })
+
+  it('typed terminal prompt (sessionless) whose turn ends while its pickup is in flight is not reported busy again (item b512e247)', async () => {
+    const stub = await startStub(() => ({ connection_id: CONNECTION, session_id: null, changed: false }), { terminalPickupDelayMs: 1_500 })
+    const poller = startPoller(stub, { session_id: null, speech_attachment_id: null, attached_at: null })
+    try {
+      assert.ok(await until(() => stub.standIn.polls().length >= 1), poller.stderr())
+      const res = await poller.runMirrorPrompt('Quick question', { kind: 'composer' })
+      assert.equal(res.status, 0, res.stderr)
+      assert.ok(await until(() => stub.standIn.terminalPickupArrivedAt !== undefined), poller.stderr())
+      // The turn ends while DevSpec has not yet answered the pickup.
+      const stopped = await poller.runMirrorStop()
+      assert.equal(stopped.status, 0, stopped.stderr)
+      const callsAtStop = stub.standIn.calls.length
+      assert.ok(await until(() => stub.standIn.pickups().some((c) => c.args.work_subject?.kind === 'terminal')), poller.stderr())
+      const pollsAfterPickup = stub.standIn.polls().length
+      assert.ok(await until(() => stub.standIn.polls().length >= pollsAfterPickup + 2), poller.stderr())
+      const busyAfterStop = stub.standIn.calls.slice(callsAtStop).filter((c) => c.name === 'poll_connection' && c.args.busy === true)
+      assert.deepEqual(busyAfterStop, [], 'a turn that already ended was reported busy again')
+      assert.equal(poller.readMarker(), null, 'the ended turn stays ended')
     } finally {
       poller.stop()
       await stub.close()

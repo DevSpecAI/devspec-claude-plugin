@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.18 - 2026-11-29
+
+- **When DevSpec is slow to answer, Claude Code's plugin no longer loses what it was reporting.** Claude Code stops each plugin step after a few seconds. Some steps, such as the ones that report a helper agent finishing or a background job starting, waited exactly that long for DevSpec, so a slow answer got the step stopped before it could note the failure or tidy up. Every request DevSpec is sent from one of these steps now gives up with a couple of seconds to spare, however many requests the step makes.
+
 ## 0.60.17 - 2026-11-29
 
 - **The line under the prompt stops saying Claude is handling a notice once it has dealt with it.** DevSpec asks Claude to settle most notices quietly, without replying in the room, so the notice's label used to stay up for the rest of the turn. Now it goes back to what Claude is actually doing as soon as Claude acts on the notice, and a notice that needs nothing doesn't take over the line at all. A turn that a notice started still shows that notice while Claude handles it.

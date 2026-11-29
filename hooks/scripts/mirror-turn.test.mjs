@@ -1119,7 +1119,9 @@ describe('the prompt hook on a connection with no room', () => {
     assert.equal(beat?.args.busy, true)
     assert.deepEqual(beat?.args.work_subject, { kind: 'terminal' }, 'a busy report with no subject would open nothing')
     assert.equal(marker()?.ownWork, true)
-    // Nothing is said in any room on the agent's behalf.
+    // Nothing is said in any room on the agent's behalf, and no room message is
+    // started by work the agent resumed by itself.
     assert.deepEqual(calls.filter((call) => call.name === 'post_session_message'), [])
+    assert.deepEqual(calls.filter((call) => call.name === 'report_pickup' && call.args.command_turn_id), [])
   })
 })

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.19 - 2026-11-29
+
+- **A prompt typed into a Claude Code terminal connected to DevSpec without a room starts sooner.** It no longer waits for an extra DevSpec call before Claude sees it. DevSpec still shows the agent Working on it straight away, and the plugin reports the prompt's work to DevSpec in the background.
+
 ## 0.60.18 - 2026-11-29
 
 - **When DevSpec is slow to answer, Claude Code's plugin no longer loses what it was reporting.** Claude Code stops each plugin step after a few seconds. Some steps, such as the ones that report a helper agent finishing or a background job starting, waited exactly that long for DevSpec, so a slow answer got the step stopped before it could note the failure or tidy up. Every request DevSpec is sent from one of these steps now gives up with a couple of seconds to spare, however many requests the step makes.

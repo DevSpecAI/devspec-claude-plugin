@@ -98,6 +98,7 @@ import { attachmentFromPoll } from './local-turn.mjs'
 import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liveness.mjs'
 import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
+import { createRefusalLogger, trimLogFile } from './poll-log.mjs'
 import {
   automationDispatchTurnUpdate,
   extractKeepaliveErrorRefusal,
@@ -1444,6 +1445,9 @@ const ACTIVITY_VERB_TOOL = {
   complete: 'report_complete',
 }
 
+/** This poller's one tracker of refusals that keep repeating (poll-log.mjs, item 8c3cba6a). */
+const REFUSAL_LOG = createRefusalLogger()
+
 export function keepaliveRefusalPath(connectionId, dir = CONNECTIONS_DIR) {
   return path.join(dir, `${connectionId}.keepalive-refusal.json`)
 }
@@ -1463,15 +1467,20 @@ export function handleKeepaliveResponse(
     verb = 'keepalive',
     log = (line) => process.stderr.write(line),
     onRefusal = null,
+    refusals = REFUSAL_LOG,
   } = {},
 ) {
   const parsed = parseKeepaliveRefusal(response)
   if (parsed.refused) {
+    // The whole structured refusal is logged when it is new or changed; an
+    // unchanged repeat is counted and mentioned at an interval (poll-log.mjs).
+    for (const line of refusals.observe(verb, `(report_keepalive) ${formatKeepaliveRefusal(parsed.refusal)}`)) log(line)
     if (connectionId) {
       try {
         writePrivateJson(keepaliveRefusalPath(connectionId, dir), {
           recorded_at: new Date().toISOString(),
           verb,
+          repeats: refusals.count(verb),
           refusal: parsed.refusal,
         })
       } catch {
@@ -1479,11 +1488,9 @@ export function handleKeepaliveResponse(
       }
     }
     if (typeof onRefusal === 'function') onRefusal(parsed.refusal)
-    log(
-      `devspec-remote-poll: activity verb ${verb} (report_keepalive) lease not renewed: ${formatKeepaliveRefusal(parsed.refusal)}\n`,
-    )
     return { renewed: false, refusal: parsed.refusal }
   }
+  for (const line of refusals.observe(verb, null)) log(line)
   if (connectionId) {
     try {
       fs.rmSync(keepaliveRefusalPath(connectionId, dir), { force: true })
@@ -3138,6 +3145,8 @@ async function main() {
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    // This poller's own log, held to its size limit as it runs (poll-log.mjs).
+    trimLogFile(path.join(CONNECTIONS_DIR, `${connectionId}.poll.log`))
     if (
       !needsSeed &&
       !catchUpCursor &&

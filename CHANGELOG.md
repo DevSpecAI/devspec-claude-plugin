@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.60.20 - 2026-11-29
+
+- **The DevSpec connection's log on your computer stays small.** When DevSpec kept turning down the same background report, the plugin wrote the full message into its log every 25 seconds for as long as the connection ran, and the log was never trimmed. It now writes the message once, then a short line every quarter hour saying it is still happening and how many times, and the log is trimmed to its newest part once it passes 5 MB.
+- **You can see what DevSpec is still turning down.** The connection's status (`remote-control-state.mjs status`) now lists any standing refusals, in full.
+
 ## 0.60.19 - 2026-11-29
 
 - **A prompt typed into a Claude Code terminal connected to DevSpec without a room starts sooner.** It no longer waits for an extra DevSpec call before Claude sees it. DevSpec still shows the agent Working on it straight away, and the plugin reports the prompt's work to DevSpec in the background.

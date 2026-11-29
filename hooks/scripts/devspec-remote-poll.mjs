@@ -2117,13 +2117,28 @@ async function main() {
           timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
         lastTurnPickedUpStartedAt = marker?.startedAt ?? null
+        const attemptId = extractPickupAttemptId(pickupRes)
         // Only the turn this pickup was for, and only while it lasts (item 108c4d26).
         if (typeof marker?.startedAt === 'number') {
           recordPickupOnTurnMarker(turnMarkerPath(connectionId), {
             startedAt: marker.startedAt,
             subject,
-            attemptId: extractPickupAttemptId(pickupRes),
+            attemptId,
           })
+        }
+        // The turn ended while DevSpec was answering (item b512e247): its Stop
+        // completed the turn before this pickup landed, so the pickup opened work
+        // nobody is doing. Close exactly that work now, by the id DevSpec returned,
+        // rather than leaving the room on Working until the next pass. Only when no
+        // turn is live at all: a newer turn's own completion covers anything else.
+        if (attemptId && !readTurnMarker(connectionId)) {
+          await mcpToolsCall({
+            mcpUrl,
+            token,
+            name: ACTIVITY_VERB_TOOL.complete,
+            arguments: { connection_id: connectionId, attempt_id: attemptId, reason: 'turn_ended_during_pickup' },
+            timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+          }).catch((e) => activityVerbFailed('complete', ACTIVITY_VERB_TOOL.complete, e, { marker }))
         }
       } catch (e) {
         activityVerbFailed(verb, name, e, { marker })

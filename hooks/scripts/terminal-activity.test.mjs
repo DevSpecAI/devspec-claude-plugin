@@ -89,7 +89,7 @@ test('a turn is under way while its marker is live; a held turn stays live', asy
   fs.writeFileSync(turnMarkerPath(h, CONNECTION_ID), JSON.stringify(marker))
   assert.deepEqual(
     await readTurnView({ home: h, connectionId: CONNECTION_ID, readText, now: T0 + 1_000 }),
-    { startedAt: T0, held: false, subject: { kind: 'command', id: MESSAGE_ID } },
+    { startedAt: T0, held: false, subject: { kind: 'command', id: MESSAGE_ID }, ownWork: false },
   )
 
   // No sign of life for the whole window: the turn is over as far as the line goes.
@@ -274,4 +274,24 @@ test('the tracker keeps only what the turn under way can use', () => {
   // A released task's title goes with it; nothing is dropped between turns.
   assert.deepEqual(pruneTracker(tracker, { turn: now, work: [] }).titles, [])
   assert.equal(pruneTracker(tracker, { turn: null, work: [] }), tracker)
+})
+
+// Item 1feff4c8: a turn Claude Code resumed by itself (after a usage limit, a helper
+// finishing) is the agent's own work, not an answer to a typed prompt.
+test('names the agent\'s own resumed work as Working, not as a terminal prompt', () => {
+  assert.equal(activityLabel({ turn: { ...turn('terminal'), ownWork: true } }), 'Working')
+  assert.equal(activityLabel({ turn: turn('terminal') }), 'Answering a terminal prompt')
+})
+
+test('reads the own-work flag off the turn marker', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-own-work-'))
+  try {
+    const file = path.join(home, '.devspec/remote-control/connections', `${CONNECTION_ID}.turn`)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ startedAt: Date.now(), held: true, workSubject: { kind: 'terminal' }, ownWork: true }))
+    const view = await readTurnView({ home, connectionId: CONNECTION_ID, readText })
+    assert.equal(view?.ownWork, true)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
 })

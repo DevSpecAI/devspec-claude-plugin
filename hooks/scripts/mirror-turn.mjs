@@ -178,7 +178,7 @@ function extractPickupAttemptId(res) {
   return null
 }
 
-function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined } = {}) {
+function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined, ownWork = undefined } = {}) {
   if (!connectionId) return null
   // A turn that is already live keeps its start. A held turn's start bounds which
   // background jobs belong to it (backgroundHoldDecision), so a wake-up prompt must
@@ -204,12 +204,18 @@ function writeTurnMarker(connectionId, { held = false, workSubject = undefined, 
       : existingLive && typeof existing?.workSubjectAttemptId === 'string' && existing.workSubjectAttemptId.trim()
         ? existing.workSubjectAttemptId.trim()
         : null
+  // The turn is the agent's own work rather than an answer to a terminal prompt
+  // (ownWorkSubject): kept while the turn and its subject last.
+  const resolvedOwnWork = ownWork !== undefined
+    ? ownWork === true
+    : existingLive && existing?.ownWork === true && normalizeWorkSubject(existing?.workSubject)?.kind === resolvedSubject?.kind
   const next = {
     startedAt,
     ...(held ? { held: true } : {}),
     ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
     ...(resolvedPickedUp ? { pickedUp: true } : {}),
     ...(resolvedAttemptId ? { workSubjectAttemptId: resolvedAttemptId } : {}),
+    ...(resolvedOwnWork ? { ownWork: true } : {}),
   }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })
@@ -220,6 +226,25 @@ function writeTurnMarker(connectionId, { held = false, workSubject = undefined, 
     /* non-fatal — the immediate busy heartbeat below still fires */
   }
   return next
+}
+
+/**
+ * The work subject for a turn that neither a person nor a DevSpec wake started
+ * (item 1feff4c8): Claude Code resuming after a usage limit, one of the agent's own
+ * helpers or background jobs finishing, a scheduled firing.
+ *
+ * A turn still open (held for its background work, or not yet ended) is what this
+ * one carries on, so it keeps that turn's subject. With nothing open it is the
+ * agent's own work: `terminal`, the subject for work no DevSpec command started,
+ * flagged `ownWork` so the status line does not call it a typed prompt. Reporting
+ * no subject would leave DevSpec showing the agent idle while it works, because a
+ * busy report with no subject opens nothing.
+ *
+ * @returns {{ subject: object, ownWork: boolean }}
+ */
+export function ownWorkSubject({ existingLive, existingSubject, existingOwnWork = false }) {
+  if (existingLive && existingSubject) return { subject: existingSubject, ownWork: existingOwnWork === true }
+  return { subject: { kind: 'terminal' }, ownWork: true }
 }
 
 /**
@@ -264,9 +289,10 @@ export function recordOwnedLaunch(connectionId, launch, { dir = CONNECTIONS_DIR,
 export function recordOwnedEnd(connectionId, id, { status = 'completed', dir = CONNECTIONS_DIR, now = Date.now() } = {}) {
   const marker = readTurnMarker(connectionId, dir)
   if (!markerIsLive(connectionId, marker, { dir, now }) || typeof id !== 'string') return false
-  const lines = readOwnedLines(connectionId, marker, dir)
-  if (!lines.some((entry) => entry.id === id && typeof entry.ended !== 'string')) return false
-  if (lines.some((entry) => entry.id === id && typeof entry.ended === 'string')) return false
+  // Ends only what is running: the id's latest line is a launch. A helper restarted
+  // after it ended in this same turn (SendMessage, item 1feff4c8) can end again.
+  const latest = readOwnedLines(connectionId, marker, dir).filter((entry) => entry.id === id).at(-1)
+  if (!latest || typeof latest.ended === 'string') return false
   try {
     fs.appendFileSync(
       ownedWorkPath(connectionId, dir),
@@ -1476,6 +1502,7 @@ async function main() {
     let promptWorkSubject = undefined
     let promptPickedUp = undefined
     let promptWorkSubjectAttemptId = undefined
+    let promptOwnWork = false
 
     // A prompt typed at this terminal opens the owner's own turn, admitted with the
     // connection capability BEFORE the model starts, so every write it makes names
@@ -1590,6 +1617,21 @@ async function main() {
           promptPickedUp = true
         }
       }
+      // Neither a person nor a DevSpec wake started this turn: Claude Code resuming
+      // after a usage limit (`auto-continuation`), a helper or background job
+      // finishing, a scheduled firing. It is still the agent working (item 1feff4c8),
+      // so it carries on the open turn's work, or failing that is reported as the
+      // agent's own work, never as nothing.
+      if (!promptWorkSubject && namedCommands.length === 0) {
+        const existingMarker = readTurnMarker(connectionId)
+        const continued = ownWorkSubject({
+          existingLive: markerIsLive(connectionId, existingMarker),
+          existingSubject: normalizeWorkSubject(existingMarker?.workSubject),
+          existingOwnWork: existingMarker?.ownWork === true,
+        })
+        promptWorkSubject = continued.subject
+        promptOwnWork = continued.ownWork
+      }
     }
 
     // The typed request recorded above, opened on DevSpec before the turn runs, with
@@ -1641,6 +1683,7 @@ async function main() {
             ? {
                 workSubject: promptWorkSubject,
                 pickedUp: promptPickedUp,
+                ownWork: promptOwnWork,
                 ...(promptWorkSubjectAttemptId ? { workSubjectAttemptId: promptWorkSubjectAttemptId } : {}),
               }
             : {}),

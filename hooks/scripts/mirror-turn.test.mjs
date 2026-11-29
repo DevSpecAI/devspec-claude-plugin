@@ -36,6 +36,7 @@ import {
   recordBackgroundLaunch,
   turnMarkerPath,
   ownedWorkPath,
+  ownWorkSubject,
 } from './mirror-turn.mjs'
 
 /** A pid above any plausible pid_max — guaranteed ESRCH, i.e. provably dead. */
@@ -1021,5 +1022,25 @@ describe('a check job or notice delivered into a running turn leaves that turn a
     assert.deepEqual(carried().at(-1), { op: 'current', ref: null })
     assert.ok(marker(), 'the agent is working, and says so')
     assert.deepEqual(calls.map((call) => [call.name, call.args.busy]), [['heartbeat_connection', true]])
+  })
+})
+
+// Item 1feff4c8: a turn neither a person nor a DevSpec wake started (Claude Code
+// resuming after a usage limit, a helper finishing) is still the agent working.
+describe('ownWorkSubject — the subject of a turn Claude Code started by itself', () => {
+  it('carries on the open turn it resumes', () => {
+    assert.deepEqual(
+      ownWorkSubject({ existingLive: true, existingSubject: { kind: 'command', id: '0a5b4c3d-1111-4222-8333-444455556666' } }),
+      { subject: { kind: 'command', id: '0a5b4c3d-1111-4222-8333-444455556666' }, ownWork: false },
+    )
+    assert.deepEqual(
+      ownWorkSubject({ existingLive: true, existingSubject: { kind: 'terminal' }, existingOwnWork: true }),
+      { subject: { kind: 'terminal' }, ownWork: true },
+    )
+  })
+
+  it('is the agent\'s own work when nothing is open, never no subject at all', () => {
+    assert.deepEqual(ownWorkSubject({ existingLive: false, existingSubject: null }), { subject: { kind: 'terminal' }, ownWork: true })
+    assert.deepEqual(ownWorkSubject({ existingLive: true, existingSubject: null }), { subject: { kind: 'terminal' }, ownWork: true })
   })
 })

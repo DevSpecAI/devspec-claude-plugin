@@ -112,8 +112,12 @@ export function delegatedChildren(lines, turn) {
     if (!entry || entry.turn !== turn || typeof entry.id !== 'string') continue
     if (typeof entry.ended === 'string') {
       ends.set(entry.id, entry)
-    } else if (DELEGATED_KINDS.has(entry.kind) && !children.has(entry.id)) {
-      children.set(entry.id, entry)
+    } else if (DELEGATED_KINDS.has(entry.kind)) {
+      // The first launch names the helper; a later one (restarted with SendMessage
+      // after it ended, item 1feff4c8) means it is running again, so any end before
+      // it no longer stands.
+      if (!children.has(entry.id)) children.set(entry.id, entry)
+      else ends.delete(entry.id)
     }
   }
   return [...children.values()].map((launch) => {

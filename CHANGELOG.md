@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.60.14 - 2026-11-29
+
+- **The room shows Claude as Working while helpers it restarted are still going.** When Claude restarts a helper agent, or sends a message to one that is still running, the room keeps showing Working until that helper finishes, even after the turn that restarted it has ended. Until now only helpers started fresh counted, so after a usage limit Claude could restart its helpers and show as Idle for hours while they worked.
+- **A turn Claude Code starts by itself is shown as work.** When Claude Code carries on after a usage limit resets, or wakes because one of Claude's own helpers or background jobs finished, the room shows Working for as long as the turn runs. It carries on whatever the last open piece of work was, or shows as Claude's own work. The line under Claude Code's prompt says "Working" for it, not "Answering a terminal prompt".
+- No room message is marked as picked up by any of this.
+
 ## 0.60.13 - 2026-11-29
 
 Dependency updates follow DevSpec's current rules. When Claude Code reviews a dependency update, such as a Dependabot or Renovate pull request, or checks one on the live site after it deploys, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.

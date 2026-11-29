@@ -81,7 +81,13 @@ export async function readTurnView({ home, connectionId, readText, now = Date.no
   if (!marker || typeof marker.startedAt !== 'number' || !Number.isFinite(marker.startedAt)) return null
   const activity = marker.held === true ? null : parseJson(await readText(turnActivityFilePath(home, connectionId)))
   if (!turnIsLive(marker, { activity, now })) return null
-  return { startedAt: marker.startedAt, held: marker.held === true, subject: normalizeWorkSubject(marker.workSubject) }
+  return {
+    startedAt: marker.startedAt,
+    held: marker.held === true,
+    subject: normalizeWorkSubject(marker.workSubject),
+    // The agent carrying on its own work, not answering a typed prompt (item 1feff4c8).
+    ownWork: marker.ownWork === true,
+  }
 }
 
 function matchString(line, key) {
@@ -414,7 +420,7 @@ export function activityLabel({ turn, tracker = emptyTracker(), work = [] }) {
   const claimed = taskLabel(work, tracker)
   if (claimed) return claimed
   if (subject?.kind === 'command') return 'Answering a room message'
-  if (subject?.kind === 'terminal') return 'Answering a terminal prompt'
+  if (subject?.kind === 'terminal') return turn.ownWork ? 'Working' : 'Answering a terminal prompt'
   return 'Working'
 }
 

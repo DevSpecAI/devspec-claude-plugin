@@ -99,6 +99,7 @@ import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liv
 import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
 import {
+  automationDispatchTurnUpdate,
   extractKeepaliveErrorRefusal,
   extractPickupAttemptId,
   formatKeepaliveRefusal,
@@ -3046,7 +3047,12 @@ async function main() {
         authoritative: false,
         executable: false,
       }) + '\n')
-      writeTurnMarker(connectionId, { workSubject: runSubject })
+      // A dispatch never takes over a live turn's subject (item 26eaa2c9).
+      const turnUpdate = automationDispatchTurnUpdate({
+        turnLive: turnIsLive(readTurnMarker(connectionId), { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) }),
+        runSubject,
+      })
+      if (turnUpdate) writeTurnMarker(connectionId, turnUpdate)
     }
     // A check job opens no turn here. Busy follows the turn the wake starts (or
     // the one it is delivered into, which it leaves as it is: item 108de10f), from

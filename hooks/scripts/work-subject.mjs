@@ -128,6 +128,27 @@ export function workSubjectKey(value) {
   return normalized ? JSON.stringify(normalized) : 'null'
 }
 
+/**
+ * What an automation run's dispatch does to the turn marker (item 26eaa2c9): the
+ * arguments for `writeTurnMarker`, or null to leave the marker exactly as it is.
+ *
+ * A dispatch is not the agent starting the run. While a turn is live (a room
+ * command, a typed prompt), the dispatch only queues the run: the turn keeps its
+ * own subject, so DevSpec, the status line and the turn's Activity keep naming the
+ * work actually under way. The run's subject takes over when its own turn starts
+ * (the prompt hook reads it off the wake). With nothing live the dispatch starts the
+ * turn, as before. A dispatch that names no run never writes a subject, so it can
+ * never clear one.
+ *
+ * @param {{ turnLive: boolean, runSubject: object|null }} input
+ * @returns {{ workSubject?: object }|null}
+ */
+export function automationDispatchTurnUpdate({ turnLive, runSubject }) {
+  if (turnLive) return null
+  const subject = normalizeWorkSubject(runSubject)
+  return subject ? { workSubject: subject } : {}
+}
+
 /** The `attempt_id` a `report_pickup` answer names, raw or wrapped as MCP content, or null. */
 export function extractPickupAttemptId(res) {
   if (!res || typeof res !== 'object') return null

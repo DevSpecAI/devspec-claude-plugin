@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.22 - 2026-11-30
+
+- **Final-check fix loops now stop cleanly instead of grinding forever.** Claude Code's workflow prose now aligns with DevSpec's five-finding-round fix budget, early evidence-backed escalation (`escalate_hold`), pausing further fix commits once a hold waits for your decision, and human reaffirmation (`reaffirm`) in Review.
+
 ## 0.60.21 - 2026-11-29
 
 - **The line under the prompt says Claude is implementing a task even when DevSpec's reply to taking it was very large.** That reply often carries the task, the project's rules and every decision that applies, and Claude Code hands such a big reply back only as a note pointing to a saved file. The line missed the claim and kept saying "Answering a room message" while DevSpec showed the task being implemented. It now reads the saved reply, so it shows the task's name, and falls back to the task Claude asked for if the file can't be read.

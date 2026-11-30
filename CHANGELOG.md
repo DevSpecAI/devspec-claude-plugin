@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.25 - 2026-11-30
+
+- **Dependency lifecycle read tool (`get_dependency_lifecycle`) and narrowed dependency skill guidance.** Allowed `get_dependency_lifecycle` in `/devspec.remote` and updated the remote-command skill to narrow single-update dependency reads with `package_name`.
+
 ## 0.60.24 - 2026-11-30
 
 - **Task scoping guidance and write-time oversized-task nudge (`size_check_ack`).** Claude Code's workflow prose now aligns with DevSpec's parent-Brief-aware write-time oversized-task soft nudge (`task_size_suggestion` and one-use `size_check_ack`).

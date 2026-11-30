@@ -174,6 +174,43 @@ describe('launchedBackgroundWork — the id a tool call left running, from its o
   })
 })
 
+// Item 1feff4c8: a helper restarted or messaged with SendMessage is work this turn
+// waits on. Result shapes are real ones from installed Claude Code sessions (2026-11).
+describe('launchedBackgroundWork — SendMessage reaching one of our helpers', () => {
+  it('reads the helper a SendMessage restarted', () => {
+    assert.deepEqual(
+      launchedBackgroundWork('SendMessage', {
+        success: true,
+        message: 'Resuming agent a19abaf',
+        resumedAgentId: 'a19abafbc760de29e',
+        revivedAgentId: 'a19abafbc760de29e',
+        pin: { id: 'a19abafbc760de29e', name: 'a19abafbc760de29e', ref: 'af6670' },
+      }),
+      { id: 'a19abafbc760de29e', kind: 'subagent' },
+    )
+    assert.deepEqual(
+      launchedBackgroundWork('SendMessage', { success: true, message: 'Resuming agent ac2925d', revivedAgentId: 'ac2925ddb3c052661', pin: { id: 'ac2925ddb3c052661' } }),
+      { id: 'ac2925ddb3c052661', kind: 'subagent' },
+    )
+  })
+
+  it('reads the running helper a message was queued for', () => {
+    assert.deepEqual(
+      launchedBackgroundWork('SendMessage', {
+        success: true,
+        message: 'Message queued for delivery to a42b0a29c7831aecb at its next tool round.',
+        pin: { id: 'a42b0a29c7831aecb', name: 'a42b0a29c7831aecb', ref: 'adeaeb' },
+      }),
+      { id: 'a42b0a29c7831aecb', kind: 'subagent' },
+    )
+  })
+
+  it('ignores a message to another session, and one that was not sent', () => {
+    assert.equal(launchedBackgroundWork('SendMessage', { success: true, message: 'delivered to devspecv2-37', display: 'x', msg_id: 'm1' }), null)
+    assert.equal(launchedBackgroundWork('SendMessage', { success: false, message: 'No agent named a1', pin: { id: 'a1' } }), null)
+  })
+})
+
 describe('parseBackgroundTasks — the host list, or "unknown"', () => {
   it('returns the list when the host sends one, even an empty one', () => {
     assert.deepEqual(parseBackgroundTasks(JSON.stringify({ background_tasks: [] })), [])

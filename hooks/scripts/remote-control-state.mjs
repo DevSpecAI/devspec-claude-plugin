@@ -83,6 +83,7 @@ import {
 import { takeTiersFor, CHANNEL_LIMITS, CHANNEL_RESERVE } from './instruction-tiers.mjs'
 import { roomStatePath, transcriptPaths } from './room-transcript.mjs'
 import { isEntryPoint } from './entry-point.mjs'
+import { trimLogFile } from './poll-log.mjs'
 import { status as signInStatus } from './devspec-login.mjs'
 
 const DEVSPEC_DIR = path.join(os.homedir(), '.devspec')
@@ -97,6 +98,21 @@ function pollerPidPath(connectionId) {
 
 function pollerLogPath(connectionId) {
   return path.join(CONNECTIONS_DIR, `${connectionId}.poll.log`)
+}
+
+/**
+ * The refusals still standing for a connection: the latest lease renewal DevSpec
+ * declined (the poller clears it on the next renewal) and the latest local-turn
+ * admission it refused, each with its whole structured refusal. Empty when none.
+ */
+export function standingRefusals(connectionId, dir = CONNECTIONS_DIR) {
+  if (typeof connectionId !== 'string' || !connectionId) return []
+  const out = []
+  for (const [kind, suffix] of [['lease_renewal', 'keepalive-refusal.json'], ['local_turn', 'local-turn-refusal.json']]) {
+    const recorded = readJson(path.join(dir, `${connectionId}.${suffix}`))
+    if (recorded && typeof recorded === 'object') out.push({ kind, ...recorded })
+  }
+  return out
 }
 
 /**
@@ -420,6 +436,9 @@ export function ensurePollerForConnection(connectionId, opts = {}) {
   const sessionId =
     typeof opts.sessionId === 'string' && opts.sessionId.length >= 8 ? opts.sessionId : null
 
+  // A log left large by an earlier poller is trimmed before this one appends to it
+  // (poll-log.mjs, item 8c3cba6a); the poller then keeps it within the limit itself.
+  trimLogFile(logPath)
   let logFd
   try {
     logFd = fs.openSync(logPath, 'a')
@@ -1354,7 +1373,11 @@ if (isMain) {
         s = null
       }
     }
-    process.stdout.write(JSON.stringify(redactConnectionState(s), null, 2) + '\n')
+    // Refusals the poller and the prompt hook kept for this connection (item
+    // 8c3cba6a): written where nobody is reading at the time, shown here for
+    // whoever checks on the connection.
+    const report = s ? { ...redactConnectionState(s), standing_refusals: standingRefusals(s.connection_id) } : redactConnectionState(s)
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n')
     process.exit(s ? 0 : 1)
   }
 

@@ -159,6 +159,14 @@ export function outstandingBackgroundWorkFromFile(transcriptPath, sinceMs) {
  *   - Agent  → `agentId` with `status: "async_launched"` (a foreground subagent
  *              finishes inside the call and needs no tracking)
  *   - Workflow → `taskId`
+ *   - SendMessage → the helper agent the message reached (item 1feff4c8). A stopped
+ *              helper it restarts comes back as `resumedAgentId` (older builds:
+ *              `revivedAgentId`); a message queued to a helper that is still running
+ *              names it as `pin.id`. Either way this turn now waits on that helper,
+ *              even though an earlier turn launched it. Measured on 689 real results
+ *              (2026-11): a cross-session delivery carries no `pin`, so it is not a
+ *              helper of ours. Counting one here is safe either way: only an id the
+ *              host still lists as running at Stop holds a turn open.
  * Each id is the one the host lists the job under in `background_tasks`.
  *
  * @returns {{ id: string, kind: 'shell'|'subagent'|'workflow', label?: string, model?: string } | null}
@@ -185,6 +193,12 @@ export function launchedBackgroundWork(toolName, toolResponse) {
     case 'Workflow': {
       const taskId = id(res.taskId)
       return taskId ? { id: taskId, kind: 'workflow' } : null
+    }
+    case 'SendMessage': {
+      if (res.success !== true) return null
+      const pinned = res.pin && typeof res.pin === 'object' ? res.pin.id : null
+      const agentId = id(res.resumedAgentId) || id(res.revivedAgentId) || id(pinned)
+      return agentId ? { id: agentId, kind: 'subagent' } : null
     }
     default:
       return null

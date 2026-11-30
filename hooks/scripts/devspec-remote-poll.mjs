@@ -95,9 +95,22 @@ import {
 
 import { DISMISSAL_KIND, questionEventStartVersion, questionEventAck, questionEventAckArguments, questionEventOffers, persistedDismissalDisposition } from './question-dismissal-events.mjs'
 import { attachmentFromPoll } from './local-turn.mjs'
-import { readTurnActivity, turnIsLive } from './turn-liveness.mjs'
-import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, recordTurnCommands } from './turn-commands.mjs'
+import { readTurnActivity, readTurnProgressMarker, turnIsLive } from './turn-liveness.mjs'
+import { clearTurnCommands, completionArguments, deliveredCommands, pickupArguments, readTurnCommands, recordTurnCommands } from './turn-commands.mjs'
 import { usageRefusalArguments } from './usage-refusal.mjs'
+import { createRefusalLogger, trimLogFile } from './poll-log.mjs'
+import {
+  automationDispatchTurnUpdate,
+  extractKeepaliveErrorRefusal,
+  extractPickupAttemptId,
+  formatKeepaliveRefusal,
+  isNonCommandWorkSubject,
+  markerAfterPickup,
+  normalizeWorkSubject,
+  parseKeepaliveRefusal,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+  workSubjectKey,
+} from './work-subject.mjs'
 import {
   commandHandoffDecision,
   commandHandoffKey,
@@ -366,20 +379,90 @@ function readTurnMarker(connectionId) {
   }
 }
 /**
- * Start a turn at honest canonical owner-command pickup from remote UI.
- * The long-lived poller re-asserts busy while this marker is fresh; Stop /
- * mirror-turn clears it when the agent turn ends.
+ * Record a pickup's answer on the turn it was sent for (item 108c4d26), never on
+ * any other. `markerAfterPickup` decides whether the marker on disk is still that
+ * turn; the write opens the existing file (`r+`) rather than creating one, so a
+ * turn whose Stop removed the marker while the pickup was in flight stays ended:
+ * recreating it reported the agent busy with old work until the 24-hour backstop.
+ * Returns true when the marker was updated.
  */
-function writeTurnMarker(connectionId) {
-  if (!connectionId) return
+export function recordPickupOnTurnMarker(file, pickup) {
+  let fd
+  try {
+    fd = fs.openSync(file, 'r+')
+  } catch {
+    return false
+  }
+  try {
+    let current = null
+    try {
+      current = JSON.parse(fs.readFileSync(fd, 'utf8'))
+    } catch {
+      return false
+    }
+    const next = markerAfterPickup(current, pickup)
+    if (!next) return false
+    const text = JSON.stringify(next)
+    fs.ftruncateSync(fd, 0)
+    fs.writeSync(fd, text, 0, 'utf8')
+    return true
+  } catch {
+    return false
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/**
+ * Start or refresh a turn marker at honest pickup (room command, automation run,
+ * or interaction continuation). Preserves `startedAt` and `held` when a turn is
+ * already live so owned background work is never detached, and records the exact
+ * `workSubject` so keepalives, polls, and non-command pickups never guess.
+ */
+function writeTurnMarker(connectionId, { workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined } = {}) {
+  if (!connectionId) return null
+  const existing = readTurnMarker(connectionId)
+  const existingLive = turnIsLive(existing, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+  const startedAt = existingLive ? existing.startedAt : Date.now()
+  const resolvedSubject = workSubject !== undefined
+    ? normalizeWorkSubject(workSubject)
+    : existingLive
+      ? normalizeWorkSubject(existing?.workSubject)
+      : null
+  const resolvedPickedUp = pickedUp !== undefined
+    ? Boolean(pickedUp)
+    : existingLive
+      ? Boolean(existing?.pickedUp)
+      : false
+  const resolvedAttemptId =
+    workSubjectAttemptId !== undefined
+      ? typeof workSubjectAttemptId === 'string' && workSubjectAttemptId.trim()
+        ? workSubjectAttemptId.trim()
+        : null
+      : existingLive && typeof existing?.workSubjectAttemptId === 'string' && existing.workSubjectAttemptId.trim()
+        ? existing.workSubjectAttemptId.trim()
+        : null
+  // A turn mirror-turn.mjs marked as the agent's own work (item 1feff4c8) stays so
+  // while its subject is unchanged: recording the pickup must not relabel it.
+  const keepsOwnWork =
+    existingLive && existing?.ownWork === true && normalizeWorkSubject(existing?.workSubject)?.kind === resolvedSubject?.kind
+  const next = {
+    startedAt,
+    ...(existingLive && existing?.held === true ? { held: true } : {}),
+    ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
+    ...(resolvedPickedUp ? { pickedUp: true } : {}),
+    ...(resolvedAttemptId ? { workSubjectAttemptId: resolvedAttemptId } : {}),
+    ...(keepsOwnWork ? { ownWork: true } : {}),
+  }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })
-    fs.writeFileSync(turnMarkerPath(connectionId), JSON.stringify({ startedAt: Date.now() }), {
+    fs.writeFileSync(turnMarkerPath(connectionId), JSON.stringify(next), {
       mode: 0o600,
     })
   } catch {
     /* non-fatal — immediate busy heartbeat at call site still fires */
   }
+  return next
 }
 
 /**
@@ -1245,6 +1328,18 @@ export function emptyTurnBackoffMs(consecutive, maxMs) {
   return Math.min(maxMs, 1_000 * 2 ** Math.min(consecutive - 1, 5))
 }
 
+/**
+ * Did DevSpec answer "nothing new" without having checked the room (item 01221e49)?
+ * A failed marker read keeps a held poll going rather than ending the connection,
+ * so the server can answer changed:false having read nothing; it says so with
+ * marker_read: 'unavailable'. A server that predates the field sends none, and
+ * that answer is taken as checked, exactly as before: treating absence as failure
+ * would re-poll every quiet answer from an older server at once, a hot loop.
+ */
+export function pollCheckedNothing(res) {
+  return res?.changed === false && res?.marker_read === 'unavailable'
+}
+
 /** Backoff after a failed poll. Rate-limit responses start higher; both cap at 30s. */
 export function errorBackoffMs(consecutive, { rateLimited = false } = {}) {
   const n = Math.max(1, Number.isFinite(consecutive) ? consecutive : 1)
@@ -1348,6 +1443,62 @@ const ACTIVITY_VERB_TOOL = {
   pickup: 'report_pickup',
   keepalive: 'report_keepalive',
   complete: 'report_complete',
+}
+
+/** This poller's one tracker of refusals that keep repeating (poll-log.mjs, item 8c3cba6a). */
+const REFUSAL_LOG = createRefusalLogger()
+
+export function keepaliveRefusalPath(connectionId, dir = CONNECTIONS_DIR) {
+  return path.join(dir, `${connectionId}.keepalive-refusal.json`)
+}
+
+/**
+ * Inspect and preserve any structured non-renewal refusal returned by `report_keepalive`
+ * (e.g. `{ renewed: false, attempt_id, connection_id, phase, outcome, message, ... }`,
+ * requirement 4e32d1a5). Logs the complete credential-redacted structured payload,
+ * persists it for diagnostics when `connectionId` is provided, and clears stale
+ * refusal state once a subsequent keepalive renews cleanly.
+ */
+export function handleKeepaliveResponse(
+  response,
+  {
+    connectionId = null,
+    dir = CONNECTIONS_DIR,
+    verb = 'keepalive',
+    log = (line) => process.stderr.write(line),
+    onRefusal = null,
+    refusals = REFUSAL_LOG,
+  } = {},
+) {
+  const parsed = parseKeepaliveRefusal(response)
+  if (parsed.refused) {
+    // The whole structured refusal is logged when it is new or changed; an
+    // unchanged repeat is counted and mentioned at an interval (poll-log.mjs).
+    for (const line of refusals.observe(verb, `(report_keepalive) ${formatKeepaliveRefusal(parsed.refusal)}`)) log(line)
+    if (connectionId) {
+      try {
+        writePrivateJson(keepaliveRefusalPath(connectionId, dir), {
+          recorded_at: new Date().toISOString(),
+          verb,
+          repeats: refusals.count(verb),
+          refusal: parsed.refusal,
+        })
+      } catch {
+        /* non-fatal diagnostics persistence */
+      }
+    }
+    if (typeof onRefusal === 'function') onRefusal(parsed.refusal)
+    return { renewed: false, refusal: parsed.refusal }
+  }
+  for (const line of refusals.observe(verb, null)) log(line)
+  if (connectionId) {
+    try {
+      fs.rmSync(keepaliveRefusalPath(connectionId, dir), { force: true })
+    } catch {
+      /* ignore */
+    }
+  }
+  return { renewed: true, refusal: null }
 }
 
 /**
@@ -1537,9 +1688,17 @@ export function createPushGate({
   localCheckMs = PUSH_LOCAL_CHECK_MS,
 } = {}) {
   let connected = false
-  let wakePending = false
+  // Wakes are COUNTED, and a wake stays pending until a poll that started after it
+  // read the live end of the room and applied what it found (item 01221e49). A
+  // single flag cleared at the start of every poll lost the wake whenever that poll
+  // could not have seen the new message: a backward history page during catch-up,
+  // a failed or timed-out poll, an event-only answer. The agent then slept until
+  // the safety timer although DevSpec had already said something was waiting.
+  let produced = 0
+  let acknowledged = 0
   let wakeWaiter = null
 
+  const pending = () => produced > acknowledged
   const notify = () => {
     if (wakeWaiter) {
       const fn = wakeWaiter
@@ -1550,7 +1709,7 @@ export function createPushGate({
 
   return {
     isConnected: () => connected,
-    hasWakePending: () => wakePending,
+    hasWakePending: pending,
     onEvent(evt) {
       if (!evt) return
       if (evt.kind === 'hello') {
@@ -1564,7 +1723,7 @@ export function createPushGate({
         evt.kind === 'interaction_event' ||
         evt.kind === 'question_dismissal_event'
       ) {
-        wakePending = true
+        produced += 1
         notify()
       }
     },
@@ -1572,13 +1731,28 @@ export function createPushGate({
       connected = false
       notify()
     },
-    consumePollWaitMs(fallbackWaitMs) {
-      const waitMs = wakePending || connected ? 0 : fallbackWaitMs
-      wakePending = false
-      return waitMs
+    /** A poll is owed without any frame: the last one failed, or could not be applied. */
+    requestPoll() {
+      produced += 1
+      notify()
+    },
+    /**
+     * Start a poll. waitMs is how long the server may hold it (none while a wake is
+     * pending or the push channel is open); ticket is the count of wakes this poll
+     * can answer, since anything committed before them is visible to it.
+     */
+    beginPoll(fallbackWaitMs) {
+      return { waitMs: pending() || connected ? 0 : fallbackWaitMs, ticket: produced }
+    },
+    /**
+     * The poll holding this ticket read the live end of the room and applied it.
+     * Wakes that arrived while it ran stay pending, so they get one more poll.
+     */
+    acknowledge(ticket) {
+      if (Number.isFinite(ticket) && ticket > acknowledged) acknowledged = Math.min(ticket, produced)
     },
     async waitIfIdle({ shouldWakeImmediately } = {}) {
-      if (!connected || wakePending) return
+      if (!connected || pending()) return
       if (typeof shouldWakeImmediately === 'function' && shouldWakeImmediately()) return
       await new Promise((resolve) => {
         let settled = false
@@ -1593,7 +1767,7 @@ export function createPushGate({
         wakeWaiter = finish
         const safetyTimer = setTimeout(finish, safetyMs)
         const localTimer = setInterval(() => {
-          if (!connected || wakePending) {
+          if (!connected || pending()) {
             finish()
             return
           }
@@ -1887,58 +2061,122 @@ async function main() {
     })
   }
 
-  // Emit a connection-scoped activity verb DIRECTLY (item 71a8b201). Best-effort: a
-  // failed verb must NEVER break the poll loop — log to stderr and move on. Busy
-  // never starts a room command (DevSpec item 6d767a58), so these verbs are what
-  // start and end the turn's activity:
+  // Emit a connection-scoped activity verb DIRECTLY (item 71a8b201, 2145bd84).
+  // Best-effort: a failed verb must NEVER break the poll loop — log to stderr and
+  // move on. Busy never starts a room command (DevSpec item 6d767a58), and an
+  // unnamed `report_pickup({ connection_id })` is NEVER sent because on DevSpecV2
+  // it would steal a concurrent waiting room command from `pending` (item 2145bd84):
   //
-  // - pickup: a turn the poller started by handing over room commands was already
-  //   named as it did (nameCommandPickups), so nothing more is sent. Any other turn
-  //   (an automation run, a background job's wake) is the connection's current one.
-  // - keepalive: the working attempt, whichever it is.
+  // - pickup: room commands were already named as they were handed over
+  //   (`nameCommandPickups` / `namePromptCommands`) and terminal local turns via
+  //   `startLocalTurn` / sessionless terminal pickup. For a non-command wake
+  //   (`server_notice`, `system_notice`, `check_job`, `automation_run`, or an
+  //   un-admitted `terminal` turn), open the source-less working attempt explicitly
+  //   with `report_pickup({ connection_id, work_subject })`. Never send bare
+  //   `report_pickup({ connection_id })`.
+  // - keepalive: refresh the working attempt with `progress_marker` (and
+  //   `work_subject` when present).
   // - complete: the backstop for a turn whose end no Stop hook reported. It names
   //   the commands this poller started that turn with; a turn it started none for
-  //   finishes only an activity no command started (turn-commands.mjs), because a
-  //   command the prompt hook named is the Stop hook's to finish, and one delivered
-  //   just as the turn ended belongs to the next turn.
-  //
-  // While an exact directed-question continuation is open, the generic verbs are the
-  // wrong writer for it (see interactionActivityPlan): pickup/complete would touch an
-  // attempt they do not own, and completing one from outside its claim generation is
-  // how other hosts sealed empty bubbles. Keepalive is translated to the exact form so
-  // Working stays truthful for as long as the model really is working.
-  async function emitActivityVerb(verb) {
+  //   finishes only an activity no command started (`command_turn_unbound: true`).
+  async function emitActivityVerb(verb, { marker = null, progressMarker = null } = {}) {
     if (!verb) return
     // The turn is over however its end is reported: what it started goes with it.
     const startedThisTurn = verb === 'complete' ? turnCommandsNamed : []
     if (verb === 'complete') {
       turnCommandsNamed = []
       turnStartNamed = false
+      lastTurnPickedUpStartedAt = null
     }
     const plan = interactionActivityPlan({ verb, continuation: interactionContinuation })
     if (plan.kind === 'suppress') return
     if (plan.kind === 'exact_keepalive') {
-      await keepaliveInteractionContinuation()
+      await keepaliveInteractionContinuation(progressMarker)
       return
     }
     const name = ACTIVITY_VERB_TOOL[verb]
     if (!name) return
-    if (verb === 'pickup' && turnStartNamed) {
-      turnStartNamed = false
+    if (verb === 'pickup') {
+      if (turnStartNamed) {
+        turnStartNamed = false
+        lastTurnPickedUpStartedAt = marker?.startedAt ?? null
+        return
+      }
+      if (marker?.pickedUp === true) {
+        lastTurnPickedUpStartedAt = marker.startedAt
+        return
+      }
+      if (typeof marker?.startedAt === 'number' && lastTurnPickedUpStartedAt === marker.startedAt) {
+        return
+      }
+      const subject = normalizeWorkSubject(marker?.workSubject)
+      // NEVER send an unnamed `report_pickup({ connection_id })` — only open a
+      // source-less attempt when we have an explicit non-command `work_subject`
+      // AND no room command is currently open for this turn (decisions 6459a009 & a2d9f38f).
+      if (!subject || subject.kind === 'command') return
+      if (readTurnCommands(connectionId, { dir: CONNECTIONS_DIR }).length > 0) return
+      try {
+        const pickupRes = await mcpToolsCall({
+          mcpUrl,
+          token,
+          name,
+          arguments: { connection_id: connectionId, work_subject: subject },
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+        })
+        lastTurnPickedUpStartedAt = marker?.startedAt ?? null
+        const attemptId = extractPickupAttemptId(pickupRes)
+        // Only the turn this pickup was for, and only while it lasts (item 108c4d26).
+        if (typeof marker?.startedAt === 'number') {
+          recordPickupOnTurnMarker(turnMarkerPath(connectionId), {
+            startedAt: marker.startedAt,
+            subject,
+            attemptId,
+          })
+        }
+        // The turn ended while DevSpec was answering (item b512e247): its Stop
+        // completed the turn before this pickup landed, so the pickup opened work
+        // nobody is doing. Close exactly that work now, by the id DevSpec returned,
+        // rather than leaving the room on Working until the next pass. Only when no
+        // turn is live at all: a newer turn's own completion covers anything else.
+        if (attemptId && !readTurnMarker(connectionId)) {
+          await mcpToolsCall({
+            mcpUrl,
+            token,
+            name: ACTIVITY_VERB_TOOL.complete,
+            arguments: { connection_id: connectionId, attempt_id: attemptId, reason: 'turn_ended_during_pickup' },
+            timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+          }).catch((e) => activityVerbFailed('complete', ACTIVITY_VERB_TOOL.complete, e, { marker }))
+        }
+      } catch (e) {
+        activityVerbFailed(verb, name, e, { marker })
+      }
+      return
+    }
+    if (verb === 'keepalive') {
+      const subject = normalizeWorkSubject(marker?.workSubject)
+      const args = {
+        connection_id: connectionId,
+        ...(progressMarker ? { progress_marker: progressMarker } : {}),
+        ...(subject ? { work_subject: subject } : {}),
+      }
+      try {
+        const res = await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
+        handleKeepaliveResponse(res, { connectionId, dir: CONNECTIONS_DIR, verb })
+      } catch (e) {
+        activityVerbFailed(verb, name, e, { marker })
+      }
       return
     }
     // Name the reason. A completion with none lands as `done`/NULL, which is
     // indistinguishable from the server's own not-busy sweep — and that ambiguity is
     // exactly why a 40-minute delay could not be attributed to anything (item
     // 79c4aa63). This path is the poller seeing the turn marker disappear.
-    const calls = verb === 'complete'
-      ? completionArguments({ connectionId, commands: startedThisTurn, reason: 'turn_marker_cleared' })
-      : [{ connection_id: connectionId }]
+    const calls = completionArguments({ connectionId, commands: startedThisTurn, reason: 'turn_marker_cleared' })
     for (const args of calls) {
       try {
-        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: 10_000 })
+        await mcpToolsCall({ mcpUrl, token, name, arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
       } catch (e) {
-        activityVerbFailed(verb, name, e)
+        activityVerbFailed(verb, name, e, { marker })
       }
     }
   }
@@ -1955,21 +2193,53 @@ async function main() {
     turnStartNamed = true
     for (const command of commands) {
       try {
-        await mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: pickupArguments(connectionId, command), timeoutMs: 10_000 })
+        await mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: pickupArguments(connectionId, command), timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS })
       } catch (e) {
         process.stderr.write(`devspec-remote-poll: report_pickup for message ${command.messageId} failed: ${e.message}\n`)
       }
     }
   }
 
-  function activityVerbFailed(verb, name, e) {
-    process.stderr.write(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
+  function activityVerbFailed(verb, name, e, { marker = null } = {}) {
+    const refusal = extractKeepaliveErrorRefusal(e)
+    if (refusal) {
+      if (verb === 'keepalive') {
+        try {
+          writePrivateJson(keepaliveRefusalPath(connectionId, CONNECTIONS_DIR), {
+            recorded_at: new Date().toISOString(),
+            verb,
+            refusal,
+          })
+        } catch {
+          /* non-fatal diagnostics persistence */
+        }
+      }
+      process.stderr.write(
+        `devspec-remote-poll: activity verb ${verb} (${name}) refused: ${formatKeepaliveRefusal(refusal)}\n`,
+      )
+    } else {
+      process.stderr.write(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
+    }
     // The server has no working attempt for us, so our turn marker is stale —
     // something already completed this turn (typically the agent's own
     // complete_turn). Keep re-asserting busy and the indicator flickers between
     // our keepalive and that completion until the turn stops looking live. Drop the marker
     // instead: the next tick reads turnActive=false and settles (item 55d1bac8).
+    //
+    // Exception (item 2145bd84): a genuinely live non-command turn (check job,
+    // notice, automation run, or terminal prompt) keeps its marker rather than
+    // being prematurely cleared on a transient keepalive refusal.
     if (isNoWorkingAttemptRefusal(e)) {
+      const liveMarker = marker || readTurnMarker(connectionId)
+      if (
+        isNonCommandWorkSubject(liveMarker?.workSubject) &&
+        turnIsLive(liveMarker, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+      ) {
+        process.stderr.write(
+          'devspec-remote-poll: server reports no working attempt on live non-command turn — keeping turn marker\n',
+        )
+        return
+      }
       clearTurnMarker(connectionId)
       process.stderr.write(
         'devspec-remote-poll: server reports no working attempt — clearing the stale turn marker\n',
@@ -1983,11 +2253,11 @@ async function main() {
    * over on the server — keep holding it and every later tick would repeat the same
    * rejection, so drop it and let the generic verbs resume.
    */
-  async function keepaliveInteractionContinuation() {
+  async function keepaliveInteractionContinuation(progressMarker = null) {
     const held = interactionContinuation
     if (!held) return
     try {
-      await mcpToolsCall({
+      const res = await mcpToolsCall({
         mcpUrl,
         token,
         connectionCapability,
@@ -1995,14 +2265,23 @@ async function main() {
         arguments: {
           connection_id: connectionId,
           attempt_id: held.attempt_id,
+          ...(progressMarker ? { progress_marker: progressMarker } : {}),
           ...continuationIdentity(held),
         },
-        timeoutMs: 10_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
+      handleKeepaliveResponse(res, { connectionId, dir: CONNECTIONS_DIR, verb: 'interaction_keepalive' })
     } catch (e) {
-      process.stderr.write(
-        `devspec-remote-poll: exact interaction keepalive failed: ${e.message}\n`,
-      )
+      const refusal = extractKeepaliveErrorRefusal(e)
+      if (refusal) {
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive refused: ${formatKeepaliveRefusal(refusal)}\n`,
+        )
+      } else {
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive failed: ${e.message}\n`,
+        )
+      }
       if (/identity|not working|denied|authority/i.test(e.message || '')) {
         clearInteractionContinuation('keepalive_rejected')
       }
@@ -2037,6 +2316,9 @@ async function main() {
   const persistedInbox = readInboxDeliveryIndex(connectionId, sessionId)
   let lastTier = null
   let lastBusySent = null
+  // The last `work_subject` sent on `poll_connection`, serialised via `workSubjectKey`
+  // (null = nothing sent yet; `'null'` = idle clear sent). Omitted when unchanged.
+  let lastWorkSubjectSentKey = null
   // The usage refusal the last poll reported (usage-refusal.mjs), so a cleared one is
   // sent as null once rather than never.
   let lastUsageRefusalSent = null
@@ -2045,6 +2327,7 @@ async function main() {
   // the poller is the one to see it, names them.
   let turnCommandsNamed = []
   let turnStartNamed = false
+  let lastTurnPickedUpStartedAt = null
   // Which room-file sections the last delivered command was told had changed, as
   // serialised JSON (roomChangesSince). Empty on boot, so a reconnecting agent is
   // told once what the room holds rather than never.
@@ -2189,7 +2472,7 @@ async function main() {
           interaction_pre_persistence_failure: true,
           ...continuationIdentity(event),
         },
-        timeoutMs: 10_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(
@@ -2234,7 +2517,7 @@ async function main() {
           ...questionEventStartVersion(event),
           ...continuationIdentity(event),
         },
-        timeoutMs: 15_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(
@@ -2347,7 +2630,7 @@ async function main() {
     // The busy signal the poll already carries keepalives THIS attempt (never opens a
     // second one), so marking the turn active is what keeps Working truthful between
     // delivery and the model's own turn actually starting.
-    writeTurnMarker(connectionId)
+    writeTurnMarker(connectionId, { pickedUp: true })
     process.stdout.write(JSON.stringify({
       type: 'wake',
       reason: event.kind === DISMISSAL_KIND ? 'directed_question_dismissal' : 'directed_question_answer',
@@ -2402,7 +2685,15 @@ async function main() {
   // server-side: the endpoint stamps a message as a command only when it is addressed
   // to THIS connection, which is what stops one agent acting on another's dispatch
   // [devspec:3e76a6cc]. Nothing in the packaged response needs re-classifying here.
-  async function pollOnce({ waitMs, busy, checkTier, catchUp = false }) {
+  async function pollOnce({
+    waitMs,
+    busy,
+    workSubject = undefined,
+    includeWorkSubject = false,
+    progressMarker = null,
+    checkTier,
+    catchUp = false,
+  }) {
     // Sampled per poll rather than cached: the whole point is to notice the moment a
     // listener stops existing, and a listener can die at any point during a hold.
     const listenerState = readState(connectionId)
@@ -2462,6 +2753,8 @@ async function main() {
         ...pollCursorArguments({ liveCursorV2, legacyCursor, catchUpCursor, needsSeed: catchUp }),
         ...(dispatchCursor ? { dispatch_cursor: dispatchCursor } : {}),
         ...(busy !== null && busy !== undefined ? { busy } : {}),
+        ...(includeWorkSubject ? { work_subject: workSubject } : {}),
+        ...(progressMarker ? { progress_marker: progressMarker } : {}),
         ...(checkTier ? { check_tier: checkTier } : {}),
         ...(catchUp ? { catch_up: true } : {}),
         ...(listenerArmed !== null ? { listener_armed: listenerArmed } : {}),
@@ -2683,8 +2976,16 @@ async function main() {
       // prompt hook names it then (mirror-turn.mjs): naming it here would start it
       // before the model has it, and a turn ending meanwhile would finish it unseen.
       const startsTurn = !turnIsLive(readTurnMarker(connectionId), { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
-      writeTurnMarker(connectionId)
-      if (startsTurn) await nameCommandPickups(deliveredCommands(ingress, persisted.executeMessageIds))
+      const cmds = deliveredCommands(ingress, persisted.executeMessageIds)
+      const cmdMessageId = cmds.at(-1)?.messageId ?? persisted.executeMessageIds.at(-1) ?? null
+      const cmdSubject = cmdMessageId ? normalizeWorkSubject({ kind: 'command', id: cmdMessageId }) : null
+      // Only update `.turn` and `workSubject` when this command actually starts a turn.
+      // When a previous turn is still live, command pickup is deferred to `mirror-turn.mjs`
+      // so the running turn's `workSubject` is never overwritten prematurely (decision 6459a009).
+      if (startsTurn) {
+        writeTurnMarker(connectionId, { workSubject: cmdSubject, pickedUp: cmds.length > 0 })
+        await nameCommandPickups(cmds)
+      }
       patchState({ last_owner_wake_at: new Date().toISOString() })
       if (persisted.handedOff) {
         // The server retired the question's attempt in the same transaction that opened
@@ -2757,6 +3058,9 @@ async function main() {
     })
     const runs = persisted.appended - persisted.checkJobs
     if (runs > 0) {
+      const automationDispatches = res.dispatches.filter((d) => d?.kind === 'automation_run' && typeof d.run_id === 'string')
+      const runId = automationDispatches.at(-1)?.run_id ?? null
+      const runSubject = runId ? normalizeWorkSubject({ kind: 'automation_run', id: runId }) : null
       process.stdout.write(JSON.stringify({
         type: 'wake',
         reason: 'automation_run',
@@ -2765,7 +3069,12 @@ async function main() {
         authoritative: false,
         executable: false,
       }) + '\n')
-      writeTurnMarker(connectionId)
+      // A dispatch never takes over a live turn's subject (item 26eaa2c9).
+      const turnUpdate = automationDispatchTurnUpdate({
+        turnLive: turnIsLive(readTurnMarker(connectionId), { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) }),
+        runSubject,
+      })
+      if (turnUpdate) writeTurnMarker(connectionId, turnUpdate)
     }
     // A check job opens no turn here. Busy follows the turn the wake starts (or
     // the one it is delivered into, which it leaves as it is: item 108de10f), from
@@ -2851,6 +3160,8 @@ async function main() {
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    // This poller's own log, held to its size limit as it runs (poll-log.mjs).
+    trimLogFile(path.join(CONNECTIONS_DIR, `${connectionId}.poll.log`))
     if (
       !needsSeed &&
       !catchUpCursor &&
@@ -2867,6 +3178,10 @@ async function main() {
           const m = readTurnMarker(connectionId)
           const liveNow = turnIsLive(m, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
           if (liveNow !== prevTurnActive) return true
+          if (liveNow) {
+            const subNow = normalizeWorkSubject(m?.workSubject)
+            if (subNow && workSubjectKey(subNow) !== lastWorkSubjectSentKey) return true
+          }
           const nextCont = activeContinuation(s?.interaction_continuation, {
             connectionId,
             sessionId,
@@ -2935,20 +3250,40 @@ async function main() {
     // Agent-authoritative "working": re-assert busy while the turn is live. Live is what
     // Claude Code shows (held for this command's own background work, or a tool call
     // recently), never a clock from pickup (turn-liveness.mjs, item 9e8dda57).
-    const marker = readTurnMarker(connectionId)
-    const turnActive = turnIsLive(marker, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+    const readTurn = () => {
+      const m = readTurnMarker(connectionId)
+      const active = turnIsLive(m, { activity: readTurnActivity(connectionId, CONNECTIONS_DIR) })
+      return { marker: m, turnActive: active, progressMarker: active ? readTurnProgressMarker(connectionId, m, CONNECTIONS_DIR) : null }
+    }
+    const before = readTurn()
+
+    // Emit the connection activity verb off the turn-active transition (pickup /
+    // keepalive / complete, item 71a8b201, 2145bd84). Best-effort inside
+    // emitActivityVerb — a failed verb never breaks the loop.
+    const verb = verbForTurnTransition(prevTurnActive, before.turnActive)
+    await emitActivityVerb(verb, { marker: before.marker, progressMarker: before.progressMarker })
+    prevTurnActive = before.turnActive
+
+    // What the held poll asserts is read AFTER the verb (item b512e247). A pickup can
+    // wait seconds on DevSpec, and the turn may end meanwhile: a typed prompt's Stop
+    // no longer waits for its pickup, so asserting busy from the read taken before
+    // it reported a turn that had already stopped as Working again. A turn that
+    // ended meanwhile still gets its completion on the next lap (prevTurnActive).
+    const { marker, turnActive, progressMarker } = verb ? readTurn() : before
+    const currentWorkSubject = turnActive ? normalizeWorkSubject(marker?.workSubject) : null
     let busyArg = null
     if (turnActive) busyArg = true
     else if (lastBusySent === true) busyArg = false
 
-    // Emit the connection activity verb off the turn-active transition (pickup /
-    // keepalive / complete, item 71a8b201). The busy signal the poll carries keeps an
-    // activity alive but never starts a room command (DevSpec item 6d767a58), so these
-    // verbs are what start and end one (emitActivityVerb). One tick = one keepalive
-    // (≈25s while a turn runs, well inside the 5-minute working lease). Best-effort
-    // inside emitActivityVerb — a failed verb never breaks the loop.
-    await emitActivityVerb(verbForTurnTransition(prevTurnActive, turnActive))
-    prevTurnActive = turnActive
+    let includeWorkSubject = false
+    let workSubjectArg = undefined
+    if (turnActive && currentWorkSubject) {
+      includeWorkSubject = true
+      workSubjectArg = currentWorkSubject
+    } else if (!turnActive && (lastBusySent === true || (lastWorkSubjectSentKey !== null && lastWorkSubjectSentKey !== 'null'))) {
+      includeWorkSubject = true
+      workSubjectArg = null
+    }
 
     // Cadence from connection STATE — with long-poll this picks the HOLD LENGTH,
     // not a gap. Both tiers deliver instantly; check_tier is 'responsive' either way
@@ -2966,18 +3301,34 @@ async function main() {
     if (needsSeed && transcriptStore && !transcriptStore.backfill.draining) beginDrain(transcriptStore)
 
     let res = null
+    // A backward history page cannot see a message that arrived after the drain
+    // began, so it never answers a wake; the seed and live polls do.
+    const historyPage = Boolean(catchUpCursor)
+    const poll = pushGate.beginPoll(tier.waitMs)
     try {
-      const effectiveWaitMs = pushGate.consumePollWaitMs(tier.waitMs)
       res = await pollOnce({
-        waitMs: effectiveWaitMs,
+        waitMs: poll.waitMs,
         busy: busyArg,
+        workSubject: workSubjectArg,
+        includeWorkSubject,
+        progressMarker,
         checkTier: tier.checkTier,
         catchUp: needsSeed,
       })
-      consecutiveErrors = 0
-      // The poll carried the busy assertion server-side, so it is now sent.
+      // The poll carried the busy / work_subject assertions server-side, so they are now sent.
       if (busyArg !== null) lastBusySent = busyArg
+      if (includeWorkSubject) lastWorkSubjectSentKey = workSubjectKey(workSubjectArg)
+      // "Nothing new" from a poll that could not check the room is a failed poll:
+      // it takes the failure path below, so its wake stays owed and the retry
+      // waits out the growing back-off rather than hammering a struggling server.
+      if (pollCheckedNothing(res)) {
+        throw new Error('DevSpec answered without checking the room (marker_read: unavailable)')
+      }
+      consecutiveErrors = 0
     } catch (e) {
+      // Nothing was read, so the next lap polls again after the back-off below
+      // instead of sleeping until the next wake or the safety timer.
+      pushGate.requestPoll()
       if (e?.code === 'owner_gone') {
         // The hold was aborted because the agent process died mid-poll — same
         // teardown as the top-of-loop check, just without waiting out the hold.
@@ -3029,6 +3380,7 @@ async function main() {
       // poll_connection briefly cannot see a row that is perfectly alive, and the
       // old code disabled the agent permanently on the strength of it. Ride it out.
       consecutiveRecoverableEnds++
+      pushGate.requestPoll()
       const label = terminal.reason ? `${terminal.status} (${terminal.reason})` : terminal.status
       if (consecutiveRecoverableEnds < RECOVERABLE_TERMINAL_MAX) {
         const backoff = errorBackoffMs(consecutiveRecoverableEnds)
@@ -3161,6 +3513,10 @@ async function main() {
       if (canonical.ok) {
         needsSeed = redrainRequested
         redrainRequested = false
+        // The room page was read and applied, and so was the run/check-job batch
+        // beside it. An event-only answer (the lane above), a rejected page or an
+        // unsaved batch answers no wake (requirement 3ea2b201).
+        if (!historyPage && automations.ok) pushGate.acknowledge(poll.ticket)
       }
       // A message held behind our answered question: when the answer is settled, the
       // next poll carries the readiness, and that is worth making at once.
@@ -3199,6 +3555,8 @@ async function main() {
     }
     needsSeed = false
     consecutiveEmpty = 0
+    // A live read that found nothing waiting answers every wake it could see.
+    if (!historyPage) pushGate.acknowledge(poll.ticket)
   }
 }
 

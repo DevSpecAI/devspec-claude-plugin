@@ -1,0 +1,44 @@
+name: Claude plugin checks
+
+on:
+  pull_request:
+    branches: [staging, main]
+  merge_group:
+  push:
+    branches: [staging, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-plugin-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    # Full hook-script suite measured ~60s at concurrency=2 on ubuntu-latest;
+    # 10 minutes gives headroom while bounding any wedged child process.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # No private-repository credentials on public PR runners (matches DevSpec-Pi
+      # and cursor-devspec-plugin). Paired server-source tests auto-skip when no
+      # sibling DevSpecV2 checkout exists.
+      - name: Run Claude plugin test suite in clean environment
+        run: |
+          TMPHOME="$(mktemp -d)"
+          trap 'rm -rf "$TMPHOME"' EXIT
+          TEST_CONCURRENCY=2
+          env -i HOME="$TMPHOME" PATH="$PATH" node --test --test-concurrency="$TEST_CONCURRENCY" hooks/scripts/*.test.mjs

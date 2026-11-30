@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.60.25 - 2026-11-30
+
+- **Dependency lifecycle read tool (`get_dependency_lifecycle`) and narrowed dependency skill guidance.** Allowed `get_dependency_lifecycle` in `/devspec.remote` and updated the remote-command skill to narrow single-update dependency reads with `package_name`.
+
+## 0.60.24 - 2026-11-30
+
+- **Task scoping guidance and write-time oversized-task nudge (`size_check_ack`).** Claude Code's workflow prose now aligns with DevSpec's parent-Brief-aware write-time oversized-task soft nudge (`task_size_suggestion` and one-use `size_check_ack`).
+
+## 0.60.23 - 2026-11-30
+
+- **Stronger requirement wording guidance and write-time wording soft nudge.** Claude Code's workflow guidance now teaches agents to write requirements as durable, well-scoped, checkable principles held to a project-wide commitment bar, and documents DevSpec's write-time `wording_suggestion` soft nudge and one-use `wording_check_ack`.
+
+## 0.60.22 - 2026-11-30
+
+- **Final-check fix loops now stop cleanly instead of grinding forever.** Claude Code's workflow prose now aligns with DevSpec's five-finding-round fix budget, early evidence-backed escalation (`escalate_hold`), pausing further fix commits once a hold waits for your decision, and human reaffirmation (`reaffirm`) in Review.
+
+## 0.60.21 - 2026-11-29
+
+- **The line under the prompt says Claude is implementing a task even when DevSpec's reply to taking it was very large.** That reply often carries the task, the project's rules and every decision that applies, and Claude Code hands such a big reply back only as a note pointing to a saved file. The line missed the claim and kept saying "Answering a room message" while DevSpec showed the task being implemented. It now reads the saved reply, so it shows the task's name, and falls back to the task Claude asked for if the file can't be read.
+
+## 0.60.20 - 2026-11-29
+
+- **The DevSpec connection's log on your computer stays small.** When DevSpec kept turning down the same background report, the plugin wrote the full message into its log every 25 seconds for as long as the connection ran, and the log was never trimmed. It now writes the message once, then a short line every quarter hour saying it is still happening and how many times, and the log is trimmed to its newest part once it passes 5 MB.
+- **You can see what DevSpec is still turning down.** The connection's status (`remote-control-state.mjs status`) now lists any standing refusals, in full.
+
+## 0.60.19 - 2026-11-29
+
+- **A prompt typed into a Claude Code terminal connected to DevSpec without a room starts sooner.** It no longer waits for an extra DevSpec call before Claude sees it. DevSpec still shows the agent Working on it straight away, and the plugin reports the prompt's work to DevSpec in the background. A quick answer that finishes before DevSpec has replied to that report is not shown as Working again afterwards.
+
+## 0.60.18 - 2026-11-29
+
+- **When DevSpec is slow to answer, Claude Code's plugin no longer loses what it was reporting.** Claude Code stops each plugin step after a few seconds. Some steps, such as the ones that report a helper agent finishing or a background job starting, waited exactly that long for DevSpec, so a slow answer got the step stopped before it could note the failure or tidy up. Every request DevSpec is sent from one of these steps now gives up with a couple of seconds to spare, however many requests the step makes.
+
+## 0.60.17 - 2026-11-29
+
+- **The line under the prompt stops saying Claude is handling a notice once it has dealt with it.** DevSpec asks Claude to settle most notices quietly, without replying in the room, so the notice's label used to stay up for the rest of the turn. Now it goes back to what Claude is actually doing as soon as Claude acts on the notice, and a notice that needs nothing doesn't take over the line at all. A turn that a notice started still shows that notice while Claude handles it.
+
+## 0.60.16 - 2026-11-29
+
+- **An automation that arrives while Claude is answering a room message no longer takes over what Claude says it's doing.** DevSpec and the line under the prompt keep naming the room message, and the turn's Activity stays with it. The automation takes over when Claude actually starts on it. An automation that arrives without naming its run never clears what Claude was doing.
+
+## 0.60.15 - 2026-11-29
+
+- **A finished turn can no longer come back as Working.** If a turn ended while Claude Code was still waiting for DevSpec to confirm it had picked up a check, a notice or an automation, the late confirmation brought the finished turn back. DevSpec then showed the agent Working on old work, and the line under the prompt showed it too, for up to a day. The confirmation now only updates the turn it was sent for, and only while that turn is still going.
+
+## 0.60.14 - 2026-11-29
+
+- **The room shows Claude as Working while helpers it restarted are still going.** When Claude restarts a helper agent, or sends a message to one that is still running, the room keeps showing Working until that helper finishes, even after the turn that restarted it has ended. Until now only helpers started fresh counted, so after a usage limit Claude could restart its helpers and show as Idle for hours while they worked.
+- **A turn Claude Code starts by itself is shown as work.** When Claude Code carries on after a usage limit resets, or wakes because one of Claude's own helpers or background jobs finished, the room shows Working for as long as the turn runs. It carries on whatever the last open piece of work was, or shows as Claude's own work. The line under Claude Code's prompt says "Working" for it, not "Answering a terminal prompt".
+- No room message is marked as picked up by any of this.
+
+## 0.60.13 - 2026-11-29
+
+Dependency updates follow DevSpec's current rules. When Claude Code reviews a dependency update, such as a Dependabot or Renovate pull request, or checks one on the live site after it deploys, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.
+
+## 0.60.12 - 2026-11-29
+
+Room messages arrive even when optional reference data is unreadable. Related rooms appear once in the room file with their optional match reason.
+
+## 0.60.11 - 2026-11-28
+
+- **When Claude hands work to subagents, the room's Activity gets only the subagent list it shows, not a second written-out copy.** That copy went nowhere anyone could see it, so it is no longer sent. Activity shows the same subagents as before, live and after they finish.
+- Needs DevSpec's matching update, which accepts Activity without a text copy.
+- Update the plugin and start a new conversation to pick this up.
+
+## 0.60.10 - 2026-11-28
+
+- **The DevSpec line under Claude Code's prompt now says what Claude is doing for DevSpec right now, in the same words DevSpec shows.** Instead of a short task code, it reads, for example, "Ruling on conflict check", "Ruling on duplicate check", "Fixing broken PR #412", "Running “Nightly dependency sweep”", "Answering a room message" or "Implementing “Fix the login redirect”". It shows the same way when the terminal is connected without a room.
+- **A check or notice that arrives while Claude is working on a task shows its own label until it's dealt with**, then the line goes back to the task. The label stays up between steps and while Claude waits on its own background work, and clears when the work ends.
+- The line only reads what the plugin already knows. It adds no requests to DevSpec and no messages to the room.
+- Update the plugin and start a new conversation to pick this up.
+
+## 0.60.9 - 2026-11-28
+
+- **Background checks, notices, and automations no longer accidentally pick up a waiting room message.** When Claude started working on a check job, a DevSpec notice, an automation run, or a terminal prompt while a room message was waiting in the queue, the plugin used to send an unnamed pickup that could steal the waiting message and mark it as being worked on before Claude saw it. The plugin now names the exact kind of work Claude is doing (a room message, terminal prompt, notice, check job, or automation run) and never sends an unnamed pickup, so waiting room messages stay waiting until Claude actually picks them up.
+- **Long turns stay alive for up to 24 hours with continuous progress tracking.** Each tool call and background job update now advances Claude's progress marker, the last-resort no-activity cutoff is now 24 hours to match DevSpec, and held turns preserve what Claude is working on across background waits until all owned work finishes.
+- Update the plugin and start a new conversation to pick this up.
+
+## 0.60.8 - 2026-11-26
+
+- **A message sent while Claude is still catching up on a room no longer waits up to 45 seconds.** When Claude joins or resumes a busy room, it reads the room's earlier messages page by page. A message that arrived during that catch-up used to be forgotten by the next page, so Claude slept until its safety timer before noticing it. Now Claude remembers every nudge from DevSpec until it has actually read the latest messages, and checks again straight after catching up.
+- **A check-in that fails or times out is retried after its short back-off**, instead of Claude going back to sleep until the next nudge or the 45-second safety timer.
+- An answer to one of Claude's own questions no longer counts as having read the room, nor does a "nothing new" answer DevSpec could not actually check, or a check-in whose check jobs or automation runs could not be saved; each of those keeps the nudge for the next check-in. An idle Claude makes no more check-ins than before.
+- Update the plugin to pick this up; it applies to the next connection.
+
+## 0.60.7 - 2026-11-26
+
+- **Inventory Map connections are now recorded directly as live editable links.** Updated Claude's remote Inventory guidance to use `manage_inventory_connections` with `action: "record"` (with codebase/config evidence) so verified connections go straight onto the Inventory Map without a confirmation gate.
+- Update the plugin and start a new conversation to pick this up.
+
+## 0.60.6 - 2026-11-25
+
+- **Claude can now read, propose, confirm, and remove Inventory Map connections in remote sessions without stopping for approval.** Connection changes are attributed to the person who asked, just like other Inventory writes.
+- **Updated Inventory guidance.** Claude's remote instructions now cover looking up curated platform fields (`profile_for_provider` / `profile_for_resource_type`), attaching matching Documents and Memories as companions, handling duplicate pre-screening previews (`preview_required` / `preview_ack`), and proposing verified connections with codebase/config evidence via `manage_inventory_connections`.
+- Update the plugin and start a new conversation to pick this up.
+
 ## 0.60.5 - 2026-11-21
 
 - **A commit is no longer stopped because DevSpec could not be reached when Claude claimed a task.** If Claude claims a task and the plugin cannot record the claim, for example because the claim's reply was too large to read and DevSpec could not be reached to look the task up, Claude's next commit now goes through, with a note on how to link it to the task. Before, every commit without a task reference was stopped until then, even while you were offline.

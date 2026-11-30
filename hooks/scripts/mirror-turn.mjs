@@ -73,17 +73,24 @@ import {
   DELEGATED_KINDS,
   delegatedChildren,
   delegationEvent,
-  delegationText,
   deliveredPicture,
   ensureTrailState,
+  extractDelegationTrailRefusal,
   latestDeliveredCommand,
+  parseDelegationTrailOutcome,
   pictureKey,
   postLatest,
   recordDeliveredPicture,
   turnIdentity,
 } from './delegation-trail.mjs'
 import { localTurnScope, localTurnToComplete, startLocalTurn } from './local-turn.mjs'
-import { readTurnActivity, turnActivityPath, turnIsLive } from './turn-liveness.mjs'
+import {
+  readTurnActivity,
+  readTurnProgressMarker,
+  recordTurnActivity,
+  turnActivityPath,
+  turnIsLive,
+} from './turn-liveness.mjs'
 import {
   clearTurnCommands,
   commandsInInbox,
@@ -93,10 +100,16 @@ import {
   recordTurnCommands,
 } from './turn-commands.mjs'
 import { isUsageRefusal, standingRefusal, usageRefusedUntil } from './usage-refusal.mjs'
+import {
+  extractWakeWorkSubject,
+  formatKeepaliveRefusal,
+  normalizeWorkSubject,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+} from './work-subject.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
-// `background_launch` is the PostToolUse hook that records a background job a turn
-// started (item beb0e005); everything else is a turn boundary.
+// `background_launch` records a background job a turn started (item beb0e005);
+// everything else is a turn boundary.
 const MODES = new Set(['user_prompt', 'stop', 'stop_failure', 'background_launch', 'subagent_stop'])
 const mode = MODES.has(process.argv[2]) ? process.argv[2] : 'stop'
 // Both end the turn; a failed one has no model left to re-arm or wait on its work.
@@ -143,25 +156,80 @@ function markerIsLive(connectionId, marker, { dir = CONNECTIONS_DIR, now = Date.
 }
 
 /**
- * Open or keep the turn. `held` records a Stop that kept the command open for its own
+ * Open or keep the turn. `held` records a Stop that kept the turn open for its own
  * background work: the poller treats a held turn as live until the next Stop rewrites
  * or clears the marker (item 9e8dda57), because nothing fires while Claude waits.
+ *
+ * Preserves `startedAt`, `workSubject`, and `pickedUp` when the turn is already live
+ * (including across `held: true` Stops) unless a new explicit value is supplied.
  */
-function writeTurnMarker(connectionId, { held = false } = {}) {
-  if (!connectionId) return
+function writeTurnMarker(connectionId, { held = false, workSubject = undefined, pickedUp = undefined, workSubjectAttemptId = undefined, ownWork = undefined } = {}) {
+  if (!connectionId) return null
   // A turn that is already live keeps its start. A held turn's start bounds which
   // background jobs belong to it (backgroundHoldDecision), so a wake-up prompt must
   // not move it past jobs that are still running.
   const existing = readTurnMarker(connectionId)
-  const startedAt = markerIsLive(connectionId, existing) ? existing.startedAt : Date.now()
+  const existingLive = markerIsLive(connectionId, existing)
+  const startedAt = existingLive ? existing.startedAt : Date.now()
+  const resolvedSubject = workSubject !== undefined
+    ? (normalizeWorkSubject(workSubject) ?? (existingLive ? normalizeWorkSubject(existing?.workSubject) : null))
+    : existingLive
+      ? normalizeWorkSubject(existing?.workSubject)
+      : null
+  const resolvedPickedUp = pickedUp !== undefined
+    ? Boolean(pickedUp || (existingLive && existing?.pickedUp))
+    : existingLive
+      ? Boolean(existing?.pickedUp)
+      : false
+  const resolvedAttemptId =
+    workSubjectAttemptId !== undefined
+      ? typeof workSubjectAttemptId === 'string' && workSubjectAttemptId.trim()
+        ? workSubjectAttemptId.trim()
+        : null
+      : existingLive && typeof existing?.workSubjectAttemptId === 'string' && existing.workSubjectAttemptId.trim()
+        ? existing.workSubjectAttemptId.trim()
+        : null
+  // The turn is the agent's own work rather than an answer to a terminal prompt
+  // (ownWorkSubject): kept while the turn and its subject last.
+  const resolvedOwnWork = ownWork !== undefined
+    ? ownWork === true
+    : existingLive && existing?.ownWork === true && normalizeWorkSubject(existing?.workSubject)?.kind === resolvedSubject?.kind
+  const next = {
+    startedAt,
+    ...(held ? { held: true } : {}),
+    ...(resolvedSubject ? { workSubject: resolvedSubject } : {}),
+    ...(resolvedPickedUp ? { pickedUp: true } : {}),
+    ...(resolvedAttemptId ? { workSubjectAttemptId: resolvedAttemptId } : {}),
+    ...(resolvedOwnWork ? { ownWork: true } : {}),
+  }
   try {
     fs.mkdirSync(CONNECTIONS_DIR, { recursive: true })
-    fs.writeFileSync(turnMarkerPath(connectionId), JSON.stringify(held ? { startedAt, held: true } : { startedAt }), {
+    fs.writeFileSync(turnMarkerPath(connectionId), JSON.stringify(next), {
       mode: 0o600,
     })
   } catch {
     /* non-fatal — the immediate busy heartbeat below still fires */
   }
+  return next
+}
+
+/**
+ * The work subject for a turn that neither a person nor a DevSpec wake started
+ * (item 1feff4c8): Claude Code resuming after a usage limit, one of the agent's own
+ * helpers or background jobs finishing, a scheduled firing.
+ *
+ * A turn still open (held for its background work, or not yet ended) is what this
+ * one carries on, so it keeps that turn's subject. With nothing open it is the
+ * agent's own work: `terminal`, the subject for work no DevSpec command started,
+ * flagged `ownWork` so the status line does not call it a typed prompt. Reporting
+ * no subject would leave DevSpec showing the agent idle while it works, because a
+ * busy report with no subject opens nothing.
+ *
+ * @returns {{ subject: object, ownWork: boolean }}
+ */
+export function ownWorkSubject({ existingLive, existingSubject, existingOwnWork = false }) {
+  if (existingLive && existingSubject) return { subject: existingSubject, ownWork: existingOwnWork === true }
+  return { subject: { kind: 'terminal' }, ownWork: true }
 }
 
 /**
@@ -206,9 +274,10 @@ export function recordOwnedLaunch(connectionId, launch, { dir = CONNECTIONS_DIR,
 export function recordOwnedEnd(connectionId, id, { status = 'completed', dir = CONNECTIONS_DIR, now = Date.now() } = {}) {
   const marker = readTurnMarker(connectionId, dir)
   if (!markerIsLive(connectionId, marker, { dir, now }) || typeof id !== 'string') return false
-  const lines = readOwnedLines(connectionId, marker, dir)
-  if (!lines.some((entry) => entry.id === id && typeof entry.ended !== 'string')) return false
-  if (lines.some((entry) => entry.id === id && typeof entry.ended === 'string')) return false
+  // Ends only what is running: the id's latest line is a launch. A helper restarted
+  // after it ended in this same turn (SendMessage, item 1feff4c8) can end again.
+  const latest = readOwnedLines(connectionId, marker, dir).filter((entry) => entry.id === id).at(-1)
+  if (!latest || typeof latest.ended === 'string') return false
   try {
     fs.appendFileSync(
       ownedWorkPath(connectionId, dir),
@@ -406,15 +475,16 @@ export async function updateDelegationTrail(state, {
     build: () => {
       const lines = readOwnedLines(connectionId, marker, dir)
       const event = delegationEvent(delegatedChildren(lines, marker.startedAt), { seq: trail.delegationSeq })
-      return event ? { event, text: delegationText(lines, marker.startedAt) } : null
+      return event ? { event } : null
     },
     // Unchanged pictures are not re-sent (item 8ea07be1): after an answer, a repeat
     // can only open an empty bubble.
     isDelivered: (payload) => deliveredPicture(connectionId, { dir, turn: marker.startedAt }) === pictureKey(payload),
     onDelivered: (payload) => recordDeliveredPicture(connectionId, { dir, turn: marker.startedAt, key: pictureKey(payload) }),
-    post: async ({ event, text }) => {
+    post: async ({ event }) => {
+      const secrets = [auth.token, state.connection_capability]
       try {
-        await call({
+        const res = await call({
           mcpUrl: auth.mcpUrl,
           token: auth.token,
           name: 'post_session_message',
@@ -422,23 +492,33 @@ export async function updateDelegationTrail(state, {
             connection_id: connectionId,
             agent_name: AGENT_NAME,
             phase: 'trail',
-            message: text,
             trail_events: [event],
             ...trail.identity,
           },
-          timeoutMs: 8_000,
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
+        const outcome = parseDelegationTrailOutcome(res, secrets)
+        if (!outcome.ok) {
+          process.stderr.write(
+            `[devspec-delegation-trail] ${JSON.stringify({ reason: outcome.reason, refusal: outcome.refusal })}\n`,
+          )
+          return { ok: false, refusal: outcome.refusal }
+        }
         return true
-      } catch {
-        return false
+      } catch (err) {
+        const refusal = extractDelegationTrailRefusal(err, secrets)
+        process.stderr.write(
+          `[devspec-delegation-trail] ${JSON.stringify({ reason: 'server_refused', refusal })}\n`,
+        )
+        return { ok: false, refusal }
       }
     },
   })
 }
 
 /**
- * SubagentStop: a subagent this turn launched has finished. Record its end and bring
- * the delegation group up to date.
+ * SubagentStop: a subagent this turn launched has finished. Record its end, advance
+ * turn activity/progress_marker, and bring the turn's subagent Activity group up to date.
  */
 export async function recordSubagentStop(raw, { load = loadState } = {}) {
   let input
@@ -453,7 +533,20 @@ export async function recordSubagentStop(raw, { load = loadState } = {}) {
   if (!state?.connection_id) return false
   if (subagentStillWaiting(state.connection_id, agentId, parseBackgroundTasks(raw))) return false
   if (!recordOwnedEnd(state.connection_id, agentId)) return false
-  await updateDelegationTrail(state)
+  recordTurnActivity(state.connection_id, { dir: CONNECTIONS_DIR })
+  const marker = readTurnMarker(state.connection_id)
+  if (marker && state.session_id) {
+    const auth = await hookAuth(state)
+    if (auth) {
+      await updateDelegationTrail(state, {
+        dir: CONNECTIONS_DIR,
+        marker,
+        ownedLines: readOwnedLines(state.connection_id, marker),
+        call: mcpToolsCall,
+        auth,
+      })
+    }
+  }
   return true
 }
 
@@ -1198,7 +1291,22 @@ async function main() {
     }
     try {
       const recorded = recordBackgroundLaunch(raw)
-      if (recorded && DELEGATED_KINDS.has(recorded.launch.kind)) await updateDelegationTrail(recorded.state)
+      if (recorded) {
+        recordTurnActivity(recorded.state.connection_id, { dir: CONNECTIONS_DIR })
+        if (DELEGATED_KINDS.has(recorded.launch.kind) && recorded.state.session_id) {
+          const marker = readTurnMarker(recorded.state.connection_id)
+          const auth = await hookAuth(recorded.state)
+          if (marker && auth) {
+            await updateDelegationTrail(recorded.state, {
+              dir: CONNECTIONS_DIR,
+              marker,
+              ownedLines: readOwnedLines(recorded.state.connection_id, marker),
+              call: mcpToolsCall,
+              auth,
+            })
+          }
+        }
+      }
     } catch {
       /* a launch we could not record only means the turn may close early */
     }
@@ -1350,54 +1458,155 @@ async function main() {
       `[devspec-remote] command kept open: ${backgroundHold.length} background job(s) still running\n`,
     )
   }
-  // Delegated work the host no longer lists has ended; the group says so before the
-  // turn's records are cleared (item d2cbd4c6).
+  // Delegated work the host no longer lists has ended; bring the subagent group
+  // up to date before the turn's records are cleared (item d2cbd4c6). Never
+  // re-sends an unchanged picture (item 8ea07be1).
   const hostList = turnMarker ? parseBackgroundTasks(raw) : null
-  if (turnMarker && Array.isArray(hostList)) {
+  if (turnMarker && sessionId) {
     try {
-      const listed = new Set(hostList.map((task) => task?.id))
-      const lines = readOwnedLines(connectionId, turnMarker)
-      for (const child of delegatedChildren(lines, turnMarker.startedAt)) {
-        if (child.status === 'running' && !stillAlive(child.id, lines, listed)) recordOwnedEnd(connectionId, child.id)
+      if (Array.isArray(hostList)) {
+        const listed = new Set(hostList.map((task) => task?.id))
+        const lines = readOwnedLines(connectionId, turnMarker)
+        for (const child of delegatedChildren(lines, turnMarker.startedAt)) {
+          if (child.status === 'running' && !stillAlive(child.id, lines, listed)) recordOwnedEnd(connectionId, child.id)
+        }
       }
-      await updateDelegationTrail(state, { marker: turnMarker })
+      await updateDelegationTrail(state, {
+        dir: CONNECTIONS_DIR,
+        marker: turnMarker,
+        ownedLines: readOwnedLines(connectionId, turnMarker),
+        call: mcpToolsCall,
+        auth: { mcpUrl, token },
+      })
     } catch {
       /* Activity is a view; the turn's end never depends on it */
     }
   }
 
   try {
+    let promptWorkSubject = undefined
+    let promptPickedUp = undefined
+    let promptOwnWork = false
+
     // A prompt typed at this terminal opens the owner's own turn, admitted with the
     // connection capability BEFORE the model starts, so every write it makes names
-    // the owner as the person who asked (item 718825fc, local-turn.mjs). Nothing
-    // else does: a room command carries its own requester, a background wake
-    // continues the turn that is already open, and a scheduled firing was asked for
-    // by nobody at this moment.
-    if (fromAPerson && connectionId && sessionId && text && String(text).trim()) {
-      const scope = localTurnScope(state, sessionId)
-      if (scope) {
-        const admitted = await startLocalTurn({
-          scope,
-          previousAttemptId: state.local_turn?.attempt_id ?? null,
-          call: (args) => mcpToolsCall({
-            mcpUrl,
-            token,
-            connectionCapability: state.connection_capability,
-            name: 'report_pickup',
-            arguments: args,
-          }),
-        })
-        if (admitted) patchOwnState(connectionId, { local_turn: admitted })
+    // the owner as the person who asked (item 718825fc, local-turn.mjs). With no
+    // room it is a `work_subject: { kind: 'terminal' }` turn (item 2145bd84), picked
+    // up by the poller (item b512e247).
+    if (fromAPerson && connectionId && text && String(text).trim()) {
+      promptWorkSubject = { kind: 'terminal' }
+      if (sessionId) {
+        const scope = localTurnScope(state, sessionId)
+        if (scope) {
+          let localTurnRefusal = null
+          const admitted = await startLocalTurn({
+            scope,
+            previousAttemptId: state.local_turn?.attempt_id ?? null,
+            onRefusal: (refusal) => {
+              localTurnRefusal = refusal
+            },
+            call: (args) => mcpToolsCall({
+              mcpUrl,
+              token,
+              connectionCapability: state.connection_capability,
+              name: 'report_pickup',
+              arguments: args,
+              timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+            }),
+          })
+          const localTurnRefusalFile = path.join(CONNECTIONS_DIR, `${connectionId}.local-turn-refusal.json`)
+          if (admitted) {
+            patchOwnState(connectionId, { local_turn: admitted })
+            promptPickedUp = true
+            try {
+              fs.rmSync(localTurnRefusalFile, { force: true })
+            } catch {
+              /* ignore */
+            }
+          } else if (localTurnRefusal) {
+            const serializedRefusal = formatKeepaliveRefusal(localTurnRefusal)
+            let persistedRefusal = localTurnRefusal
+            try {
+              persistedRefusal = JSON.parse(serializedRefusal)
+            } catch {
+              /* fallback to raw object */
+            }
+            try {
+              writePrivateJson(localTurnRefusalFile, {
+                recorded_at: new Date().toISOString(),
+                connection_id: connectionId,
+                refusal: persistedRefusal,
+              })
+            } catch {
+              /* non-fatal */
+            }
+            try {
+              process.stderr.write(`[devspec-local-turn] local prompt pickup refused: ${serializedRefusal}\n`)
+            } catch {
+              /* ignore */
+            }
+          }
+        }
       }
+      // With no room, the prompt is not held for a pickup report (item b512e247). The
+      // marker below records the terminal turn as not yet picked up, and the poller
+      // sends that report itself, off the prompt's path, recording its answer only
+      // on this turn (devspec-remote-poll.mjs recordPickupOnTurnMarker). The busy
+      // heartbeat below already shows the agent Working in the meantime.
     }
 
-    // A DevSpec room command Claude Code is handing the model now: start it by name.
-    if (mode === 'user_prompt' && !fromAPerson && connectionId && promptOrigin(raw) === 'task-notification') {
-      await namePromptCommands({
-        connectionId,
-        text,
-        call: (args) => mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: args, timeoutMs: 5_000 }),
-      })
+    // A DevSpec room command or non-command wake Claude Code is handing the model now.
+    if (mode === 'user_prompt' && !fromAPerson && connectionId) {
+      let namedCommands = []
+      if (promptOrigin(raw) === 'task-notification') {
+        namedCommands = await namePromptCommands({
+          connectionId,
+          text,
+          call: (args) => mcpToolsCall({ mcpUrl, token, name: 'report_pickup', arguments: args, timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS }),
+        })
+      }
+      promptWorkSubject = extractWakeWorkSubject(text)
+      if (namedCommands.length > 0) {
+        promptPickedUp = true
+        if (!promptWorkSubject) {
+          promptWorkSubject = normalizeWorkSubject({ kind: 'command', id: namedCommands.at(-1).messageId })
+        }
+      } else if (promptWorkSubject && promptWorkSubject.kind !== 'command') {
+        // CRITICAL (decisions 6459a009 & a2d9f38f): if a room command or local turn
+        // is already parked waiting on background work (`existing.held === true` or
+        // open `.turn-commands.jsonl`), a check job or notice delivered during that
+        // pause must NOT overwrite the still-working parent command's `workSubject`
+        // or trigger a non-command `report_pickup` onto that parent attempt.
+        const existingMarker = readTurnMarker(connectionId)
+        const existingLive = markerIsLive(connectionId, existingMarker)
+        const openTurnCommands = readTurnCommands(connectionId, { dir: CONNECTIONS_DIR })
+        const existingSubject = existingLive ? normalizeWorkSubject(existingMarker?.workSubject) : null
+        const parentCommandOrLocalActive = Boolean(
+          existingLive &&
+            (openTurnCommands.length > 0 ||
+              existingSubject?.kind === 'command' ||
+              existingSubject?.kind === 'terminal'),
+        )
+        if (parentCommandOrLocalActive) {
+          promptWorkSubject = existingSubject || undefined
+          promptPickedUp = true
+        }
+      }
+      // Neither a person nor a DevSpec wake started this turn: Claude Code resuming
+      // after a usage limit (`auto-continuation`), a helper or background job
+      // finishing, a scheduled firing. It is still the agent working (item 1feff4c8),
+      // so it carries on the open turn's work, or failing that is reported as the
+      // agent's own work, never as nothing.
+      if (!promptWorkSubject && namedCommands.length === 0) {
+        const existingMarker = readTurnMarker(connectionId)
+        const continued = ownWorkSubject({
+          existingLive: markerIsLive(connectionId, existingMarker),
+          existingSubject: normalizeWorkSubject(existingMarker?.workSubject),
+          existingOwnWork: existingMarker?.ownWork === true,
+        })
+        promptWorkSubject = continued.subject
+        promptOwnWork = continued.ownWork
+      }
     }
 
     // The typed request recorded above, opened on DevSpec before the turn runs, with
@@ -1442,8 +1651,19 @@ async function main() {
     let stopDecisionAction = null
     // What the turn started, read before the turn's end removes the record of it.
     const turnCommands = turnActive ? [] : readTurnCommands(connectionId, { dir: CONNECTIONS_DIR })
-    if (turnActive) writeTurnMarker(connectionId, { held: !!backgroundHold })
-    else clearTurnMarker(connectionId)
+    const activeMarker = turnActive
+      ? writeTurnMarker(connectionId, {
+          held: !!backgroundHold,
+          ...(mode === 'user_prompt'
+            ? {
+                workSubject: promptWorkSubject,
+                pickedUp: promptPickedUp,
+                ownWork: promptOwnWork,
+              }
+            : {}),
+        })
+      : null
+    if (!turnActive) clearTurnMarker(connectionId)
 
     // Busy heartbeat — one connection-native path (attached or sessionless). The
     // server broadcasts agent_status for the attached session, so no session-keyed
@@ -1456,6 +1676,8 @@ async function main() {
         nowMs: Date.now(),
       })
       if (usage.store !== undefined) patchOwnState(connectionId, { usage_refused_until: usage.store })
+      const effectiveSubject = turnActive ? normalizeWorkSubject(activeMarker?.workSubject) : null
+      const progressMarker = turnActive ? readTurnProgressMarker(connectionId, activeMarker, CONNECTIONS_DIR) : null
       await mcpToolsCall({
         mcpUrl,
         token,
@@ -1465,6 +1687,12 @@ async function main() {
           agent_name: agentName,
           status: 'live',
           busy: turnActive,
+          ...(turnActive
+            ? {
+                ...(effectiveSubject ? { work_subject: effectiveSubject } : {}),
+                ...(progressMarker ? { progress_marker: progressMarker } : {}),
+              }
+            : { work_subject: null }),
           ...usage.args,
         },
       })
@@ -1505,6 +1733,7 @@ async function main() {
                 reason: 'turn_end',
                 ...continuationIdentity(stopDecision.continuation),
               },
+              timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             })
             clearStoredContinuation(connectionId)
           } catch {
@@ -1523,7 +1752,13 @@ async function main() {
           })
           for (const args of calls) {
             try {
-              await mcpToolsCall({ mcpUrl, token, name: 'report_complete', arguments: args })
+              await mcpToolsCall({
+                mcpUrl,
+                token,
+                name: 'report_complete',
+                arguments: args,
+                timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+              })
             } catch {
               /* non-fatal — the poller's marker-driven backstop still runs */
             }

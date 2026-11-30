@@ -20,6 +20,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { isNonCommandWakeSubject, normalizeWorkSubject } from './work-subject.mjs'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -47,9 +48,21 @@ const PICKUP_WINDOW_MS = 15_000
 export function turnIdentity({ state, marker, latestCommand }) {
   const sessionId = typeof state?.session_id === 'string' ? state.session_id : null
   if (!sessionId || typeof marker?.startedAt !== 'number') return null
+  const workSubject = normalizeWorkSubject(marker?.workSubject)
+  // Non-command wakes (`server_notice`, `system_notice`, `check_job`, `automation_run`)
+  // bind directly to DevSpecV2's active unexpired source-less working attempt by
+  // omitting both `command_turn_id` and `command_turn_unbound` (item 2145bd84).
+  if (isNonCommandWakeSubject(workSubject)) {
+    return {}
+  }
   const local = state.local_turn
   if (local && typeof local.attempt_id === 'string' && local.session_id === sessionId) {
     return { command_turn_unbound: true, local_turn: true }
+  }
+  // A terminal prompt without a recorded local_turn attempt still binds as a
+  // source-less working attempt when attached.
+  if (workSubject?.kind === 'terminal') {
+    return {}
   }
   if (
     latestCommand &&
@@ -99,8 +112,12 @@ export function delegatedChildren(lines, turn) {
     if (!entry || entry.turn !== turn || typeof entry.id !== 'string') continue
     if (typeof entry.ended === 'string') {
       ends.set(entry.id, entry)
-    } else if (DELEGATED_KINDS.has(entry.kind) && !children.has(entry.id)) {
-      children.set(entry.id, entry)
+    } else if (DELEGATED_KINDS.has(entry.kind)) {
+      // The first launch names the helper; a later one (restarted with SendMessage
+      // after it ended, item 1feff4c8) means it is running again, so any end before
+      // it no longer stands.
+      if (!children.has(entry.id)) children.set(entry.id, entry)
+      else ends.delete(entry.id)
     }
   }
   return [...children.values()].map((launch) => {
@@ -171,30 +188,6 @@ export function delegationEvent(children, { seq }) {
     if (Number.isFinite(span) && span >= 0) event.durationMs = span
   }
   return event
-}
-
-/**
- * The plain-text companion every trail post must carry: one line per launch and end,
- * in the order they happened. The server folds successive trail texts by prefix, so
- * it only ever grows; the panel shows it only when no structured events render.
- */
-export function delegationText(lines, turn) {
-  const labels = new Map()
-  const out = []
-  for (const entry of lines) {
-    if (!entry || entry.turn !== turn || typeof entry.id !== 'string') continue
-    if (typeof entry.ended !== 'string') {
-      if (!DELEGATED_KINDS.has(entry.kind) || labels.has(entry.id)) continue
-      const name = label(entry.label || 'subagent', 120)
-      labels.set(entry.id, { name, at: Date.parse(entry.at) })
-      out.push(`- Started ${name}${entry.model ? ` (${label(entry.model, 160)})` : ''}`)
-    } else if (labels.has(entry.id)) {
-      const { name, at } = labels.get(entry.id)
-      const seconds = Math.round((Date.parse(entry.ended) - at) / 1000)
-      out.push(`- ${name} ${entry.status === 'failed' ? 'failed' : 'finished'}${Number.isFinite(seconds) && seconds >= 0 ? ` after ${seconds}s` : ''}`)
-    }
-  }
-  return out.length ? ['Delegated work', ...out].join('\n') : ''
 }
 
 /* ------------------------------------------------------------------ *
@@ -282,6 +275,73 @@ export function pictureKey(payload) {
  * A lock older than the hook timeout (hooks.json gives these hooks 10 s) belongs to a
  * holder Claude Code has already killed, so it is taken over.
  */
+function asPlainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+}
+
+function redactRefusalSecrets(value, secrets = []) {
+  const known = secrets.filter((s) => typeof s === 'string' && s.length >= 8)
+  const scrub = (text) => {
+    let out = text
+    for (const secret of known) out = out.split(secret).join('[REDACTED]')
+    return out.replace(/dvsc_[A-Za-z0-9_-]+/g, '[REDACTED_CONNECTION_CAPABILITY]')
+  }
+  const visit = (item) => {
+    if (typeof item === 'string') return scrub(item)
+    if (Array.isArray(item)) return item.map(visit)
+    const obj = asPlainObject(item)
+    if (!obj) return item
+    return Object.fromEntries(
+      Object.entries(obj)
+        .filter(([k]) => !['token', 'connection_capability', 'connectionCapability', '_meta'].includes(k))
+        .map(([k, v]) => [k, visit(v)]),
+    )
+  }
+  return visit(value)
+}
+
+/** Preserve the full structured refusal from a thrown MCP error (requirement 4e32d1a5). */
+export function extractDelegationTrailRefusal(error, secrets = []) {
+  const details = asPlainObject(error?.details)
+  if (details && Object.keys(details).length > 0) {
+    const preserved = { ...details }
+    if (typeof error?.code === 'string' && preserved.code === undefined) preserved.code = error.code
+    if (Number.isInteger(error?.status) && preserved.status === undefined) preserved.status = error.status
+    return redactRefusalSecrets(preserved, secrets)
+  }
+  const fallback = {
+    message: error instanceof Error ? error.message : String(error),
+    ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+    ...(Number.isInteger(error?.status) ? { status: error.status } : {}),
+  }
+  return redactRefusalSecrets(fallback, secrets)
+}
+
+/** Classify a resolved delegation trail post so error/skipped responses preserve refusal details and are never marked delivered. */
+export function parseDelegationTrailOutcome(res, secrets = []) {
+  const obj = asPlainObject(res)
+  if (!obj) return { ok: true }
+  const inner = asPlainObject(obj.result)
+  if (obj.isError === true || inner?.isError === true) {
+    const structured =
+      asPlainObject(obj.structuredContent) ||
+      asPlainObject(inner?.structuredContent) ||
+      asPlainObject(obj.details) ||
+      asPlainObject(obj.refusal) ||
+      { ...obj }
+    return { ok: false, reason: 'server_refused', refusal: redactRefusalSecrets({ ...structured }, secrets) }
+  }
+  const delivery = asPlainObject(obj.delivery)
+  const deliveryStatus = typeof delivery?.status === 'string' ? delivery.status : null
+  if (deliveryStatus === 'skipped' || obj.skipped === true || obj.noop === true) {
+    return { ok: false, reason: 'delivery_skipped', refusal: redactRefusalSecrets({ ...obj }, secrets) }
+  }
+  if (deliveryStatus === 'rejected' || obj.error !== undefined) {
+    return { ok: false, reason: 'server_refused', refusal: redactRefusalSecrets({ ...obj }, secrets) }
+  }
+  return { ok: true }
+}
+
 const LOCK_STALE_MS = 15_000
 
 export async function postLatest(connectionId, {
@@ -317,13 +377,20 @@ export async function postLatest(connectionId, {
     }
   }
   let posted = 0
+  let refusal
   try {
     for (;;) {
       fs.rmSync(dirty, { force: true })
       const payload = build()
       if (payload && !isDelivered(payload)) {
-        const ok = await post(payload)
-        if (!ok) break
+        const result = await post(payload)
+        const ok = typeof result === 'object' && result !== null ? result.ok !== false : Boolean(result)
+        if (!ok) {
+          if (result && typeof result === 'object' && result.refusal !== undefined) {
+            refusal = result.refusal
+          }
+          break
+        }
         onDelivered(payload)
         posted++
       }
@@ -332,5 +399,5 @@ export async function postLatest(connectionId, {
   } finally {
     fs.rmSync(lock, { force: true })
   }
-  return { posted, deferred: false }
+  return { posted, deferred: false, ...(refusal !== undefined ? { refusal } : {}) }
 }

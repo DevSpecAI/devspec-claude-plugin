@@ -18,6 +18,7 @@
  */
 import type { Register } from 'claude-code'
 
+import { hookLimitMs } from './scripts/hook-limit-table.mjs'
 import { boundConnectionId } from './scripts/terminal-status.mjs'
 import { parseTelemetryRecord, refreshedRecord, settledRecord, telemetryPath } from './scripts/agent-telemetry.mjs'
 
@@ -69,7 +70,7 @@ export function watchTurnsForTelemetry(on: Parameters<Register>[0]): void {
             nowIso: new Date().toISOString(),
           }))
           await $.process.run(['node', `${$.plugin.root}/hooks/scripts/devspec-telemetry.mjs`, 'send', connectionId], {
-            timeoutMs: 15_000,
+            timeoutMs: hookLimitMs('devspec-telemetry.mjs send'),
           })
         })().catch(() => undefined)
       }
@@ -111,7 +112,7 @@ export function watchTurnsForTelemetry(on: Parameters<Register>[0]): void {
           nowIso: new Date().toISOString(),
         }))
         await $.process.run(['node', `${$.plugin.root}/hooks/scripts/devspec-telemetry.mjs`, 'send', connectionId], {
-          timeoutMs: 15_000,
+          timeoutMs: hookLimitMs('devspec-telemetry.mjs send'),
         })
       })().catch(() => undefined)
     }

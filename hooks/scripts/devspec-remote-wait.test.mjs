@@ -2177,6 +2177,8 @@ describe('check jobs and notices are delivered as they arrive, turn or no turn (
         'in the order they arrived, the command in its place among them',
       )
       await until(() => conn.state().inbox_byte_offset === end, 'the cursor at the end of the inbox')
+      // The pass diagnostic is written separately from the events and cursor.
+      await until(() => conn.passes().length > 0, 'the completed pass diagnostic')
       // One pass handed over all four: nothing was paced out, one per turn or otherwise.
       assert.deepEqual(conn.passes(), [4])
       // Delivering is all the stream does: the turn is still the one that was running.

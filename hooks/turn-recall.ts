@@ -57,8 +57,19 @@ export async function recallBlock($: Api, e: Submitted): Promise<string | null> 
   }
 }
 
-export function mirrorAndRecallPrompts(on: Hooks): void {
+/**
+ * `observe` sees each prompt before anything else runs and can change nothing: the
+ * status line reads a DevSpec wake's details from it (terminal-status.ts, item
+ * abbf38d1). Claude Code takes one unmatched `prompt.submit` hook per module, so it
+ * rides on this one rather than registering its own.
+ */
+export function mirrorAndRecallPrompts(on: Hooks, { observe }: { observe?: (e: Submitted) => void } = {}): void {
   on('prompt.submit', async ($, e, next) => {
+    try {
+      observe?.(e)
+    } catch {
+      /* the display never holds a prompt back */
+    }
     const [, block] = await Promise.all([mirrorPrompt($, e), recallBlock($, e)])
     return next(block ? { ...e, context: [...(e.context ?? []), block] } : e)
   })

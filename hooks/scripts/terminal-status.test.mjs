@@ -19,7 +19,11 @@ import {
   readConnectionView,
   transitionToast,
   workChange,
+  isOversizeNotice,
+  oversizedResultFile,
+  savedReplyText,
 } from './terminal-status.mjs'
+import { activityLabel, emptyTracker, observeToolCall } from './terminal-activity.mjs'
 import { saveConversationProject } from './conversation-project.mjs'
 import { disabledStatePatch, patchConnectionState } from './devspec-remote-poll.mjs'
 
@@ -134,17 +138,22 @@ test('the first reading is never announced; connecting afterwards is', async () 
   assert.equal(transitionToast(v, v), undefined)
 })
 
-test('claimed work shows by short code and clears when the work is recorded', async () => {
+test('claimed work shows by its title and clears when the work is recorded', async () => {
   const { view } = connectedHome()
   const v = await view()
   const tool = 'mcp__plugin_devspec_devspec__claim_work_item'
-  let work = applyWorkChange([], workChange({
+  const claim = {
     tool,
     input: { task_id: ITEM_ID },
-    resultText: JSON.stringify({ id: ITEM_ID, title: 'x', claim_success: true }),
+    resultText: JSON.stringify({ id: ITEM_ID, title: 'Fix the login redirect', claim_success: true }),
     isError: false,
-  }))
-  assert.equal(formatStatusLine(v, work), 'Cosmic Raven · DevSpec · working on c6dcb524')
+  }
+  let work = applyWorkChange([], workChange(claim))
+  const tracker = observeToolCall(emptyTracker(), claim, 1)
+  // Between turns the claim is still this conversation's work.
+  assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker, work })), 'Cosmic Raven · working on “Fix the login redirect” · DevSpec')
+  // Without a title DevSpec gave, it reads as a task, never as the task's id.
+  assert.equal(formatStatusLine(v, activityLabel({ turn: null, tracker: emptyTracker(), work })), 'Cosmic Raven · working on a task · DevSpec')
 
   work = applyWorkChange(work, workChange({
     tool: 'mcp__devspec__record_implementation',
@@ -162,4 +171,55 @@ test('a refused or failed claim is not work in hand', () => {
   assert.equal(workChange({ tool, input, resultText: JSON.stringify({ error: 'Task is already claimed by another agent', code: 'already_claimed' }), isError: false }), null)
   assert.equal(workChange({ tool, input, resultText: 'Task is claimed by another agent', isError: true }), null)
   assert.equal(workChange({ tool: 'mcp__plugin_devspec_devspec__get_task', input, resultText: '{}', isError: false }), null)
+})
+
+// Item d38bcc78: a claim's reply is often too large for Claude Code to hand back
+// whole, and the status line kept saying "Answering a room message" while DevSpec
+// showed the agent implementing the task. Both notice forms are real ones.
+const BIG_TASK = 'a79d06ab-f499-4a3d-8db4-2fbbc46bc462'
+const SAVED_IN = 'f002b3fe-6c89-4fba-922e-9538f3c6f3f2'
+const OLD_NOTICE = `Error: result (104,270 characters across 1,420 lines) exceeds maximum allowed tokens. Output has been saved to /home/u/.claude/projects/p/${SAVED_IN}/tool-results/mcp-plugin_devspec_devspec-claim_work_item-1795988544410-6anx6x.txt.\nFormat: Plain text`
+const NEW_NOTICE = `<persisted-output>\nOutput too large (53.7KB). Full output saved to: /home/u/.claude/projects/p/${SAVED_IN}/tool-results/toolu_01LLBeMutwpgAVrTLVVsRcf9.json\n\nPreview (first 2KB):\n[...]\n</persisted-output>`
+const claimCall = (resultText, taskId = BIG_TASK, isError = true) => ({ tool: 'mcp__plugin_devspec_devspec__claim_work_item', input: { task_id: taskId }, resultText, isError })
+
+test('a claim whose reply arrived only as a size notice still counts as task work', () => {
+  assert.equal(isOversizeNotice(OLD_NOTICE), true)
+  assert.equal(isOversizeNotice(NEW_NOTICE), true)
+  assert.deepEqual(workChange(claimCall(OLD_NOTICE)), { add: BIG_TASK })
+  assert.deepEqual(workChange(claimCall(NEW_NOTICE, BIG_TASK, false)), { add: BIG_TASK })
+  // A task asked for by short code is not guessed from a notice.
+  assert.equal(workChange(claimCall(OLD_NOTICE, 'a79d06ab')), null)
+  // A refusal DevSpec actually sent still never counts.
+  assert.equal(workChange(claimCall(JSON.stringify({ claim_success: false, id: BIG_TASK }), BIG_TASK, false)), null)
+  // Recording the task clears it, however large that reply is too.
+  assert.deepEqual(
+    workChange({ tool: 'mcp__plugin_devspec_devspec__record_implementation', input: { task_id: BIG_TASK }, resultText: OLD_NOTICE, isError: true }),
+    { remove: BIG_TASK },
+  )
+})
+
+test('reads only the saved file a notice names in this conversation\'s results', () => {
+  assert.equal(oversizedResultFile(OLD_NOTICE, SAVED_IN), `/home/u/.claude/projects/p/${SAVED_IN}/tool-results/mcp-plugin_devspec_devspec-claim_work_item-1795988544410-6anx6x.txt`)
+  assert.equal(oversizedResultFile(NEW_NOTICE, SAVED_IN), `/home/u/.claude/projects/p/${SAVED_IN}/tool-results/toolu_01LLBeMutwpgAVrTLVVsRcf9.json`)
+  assert.equal(oversizedResultFile(OLD_NOTICE, 'another-conversation'), null)
+  assert.equal(oversizedResultFile(OLD_NOTICE.replace('/tool-results/', '/elsewhere/'), SAVED_IN), null)
+  assert.equal(oversizedResultFile(OLD_NOTICE.replace(`/${SAVED_IN}/`, `/${SAVED_IN}/../x/`), SAVED_IN), null)
+  assert.equal(oversizedResultFile('{"id":"x"}', SAVED_IN), null)
+})
+
+test('takes the reply out of a saved file in either form it is saved in', () => {
+  const reply = JSON.stringify({ id: BIG_TASK, title: 'Let agents name their work', claim_success: true })
+  assert.equal(savedReplyText(reply), reply)
+  assert.equal(savedReplyText(JSON.stringify([{ type: 'text', text: reply }])), reply)
+  assert.equal(savedReplyText('not json'), 'not json')
+  assert.deepEqual(workChange(claimCall(savedReplyText(JSON.stringify([{ type: 'text', text: reply }])), BIG_TASK, false)), { add: BIG_TASK })
+})
+
+test('the line names the task for a claim whose reply came back as a size notice', async () => {
+  const { activityLabel, emptyTracker } = await import('./terminal-activity.mjs')
+  const roomTurn = { startedAt: 1, held: false, subject: { kind: 'command', id: '5b6c7d8e-9f01-4234-8567-89abcdef0123' }, ownWork: false }
+  // Before: the notice was read as no claim, so the room message showed.
+  assert.equal(activityLabel({ turn: roomTurn, tracker: emptyTracker(), work: [] }), 'Answering a room message')
+  const change = workChange(claimCall(NEW_NOTICE))
+  assert.equal(activityLabel({ turn: roomTurn, tracker: emptyTracker(), work: [change.add] }), 'Implementing a task')
 })

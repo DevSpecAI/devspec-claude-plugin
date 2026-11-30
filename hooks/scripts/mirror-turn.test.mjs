@@ -36,6 +36,7 @@ import {
   recordBackgroundLaunch,
   turnMarkerPath,
   ownedWorkPath,
+  ownWorkSubject,
 } from './mirror-turn.mjs'
 
 /** A pid above any plausible pid_max — guaranteed ESRCH, i.e. provably dead. */
@@ -663,9 +664,9 @@ describe('backgroundHoldDecision — a Stop that only waits on background work k
     assert.equal(backgroundHoldDecision({ marker: null, transcriptPath: '/t.jsonl', now: NOW, readOutstanding: () => [job] }), null)
   })
 
-  it('never holds a turn the poller has already let go (no sign of life for an hour)', () => {
+  it('never holds a turn the poller has already let go (no sign of life for 24 hours)', () => {
     const hold = backgroundHoldDecision({
-      marker: { startedAt: NOW - 60 * 60 * 1000 },
+      marker: { startedAt: NOW - 24 * 60 * 60 * 1000 },
       transcriptPath: '/t.jsonl',
       now: NOW,
       readOutstanding: () => [job],
@@ -1021,5 +1022,106 @@ describe('a check job or notice delivered into a running turn leaves that turn a
     assert.deepEqual(carried().at(-1), { op: 'current', ref: null })
     assert.ok(marker(), 'the agent is working, and says so')
     assert.deepEqual(calls.map((call) => [call.name, call.args.busy]), [['heartbeat_connection', true]])
+  })
+})
+
+// Item 1feff4c8: a turn neither a person nor a DevSpec wake started (Claude Code
+// resuming after a usage limit, a helper finishing) is still the agent working.
+describe('ownWorkSubject — the subject of a turn Claude Code started by itself', () => {
+  it('carries on the open turn it resumes', () => {
+    assert.deepEqual(
+      ownWorkSubject({ existingLive: true, existingSubject: { kind: 'command', id: '0a5b4c3d-1111-4222-8333-444455556666' } }),
+      { subject: { kind: 'command', id: '0a5b4c3d-1111-4222-8333-444455556666' }, ownWork: false },
+    )
+    assert.deepEqual(
+      ownWorkSubject({ existingLive: true, existingSubject: { kind: 'terminal' }, existingOwnWork: true }),
+      { subject: { kind: 'terminal' }, ownWork: true },
+    )
+  })
+
+  it('is the agent\'s own work when nothing is open, never no subject at all', () => {
+    assert.deepEqual(ownWorkSubject({ existingLive: false, existingSubject: null }), { subject: { kind: 'terminal' }, ownWork: true })
+    assert.deepEqual(ownWorkSubject({ existingLive: true, existingSubject: null }), { subject: { kind: 'terminal' }, ownWork: true })
+  })
+})
+
+// The real prompt hook, run as Claude Code's hooks module runs it, against a fake
+// DevSpec that records every call (items b512e247 and 1feff4c8).
+describe('the prompt hook on a connection with no room', () => {
+  const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mirror-turn.mjs')
+  const CONNECTION = '44444444-4444-4444-8444-444444444444'
+  const CONVERSATION = 'conversation-b512e247'
+  let server
+  let url
+  let calls = []
+  let home
+  let connections
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => { body += chunk })
+      req.on('end', () => {
+        const rpc = JSON.parse(body)
+        calls.push({ name: rpc.params?.name, args: rpc.params?.arguments ?? {} })
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] } }))
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    url = `http://127.0.0.1:${server.address().port}/api/mcp`
+  })
+  after(() => server.close())
+
+  function seed() {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-sessionless-'))
+    connections = path.join(home, '.devspec', 'remote-control', 'connections')
+    fs.mkdirSync(connections, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(connections, `${CONNECTION}.json`), JSON.stringify({
+      enabled: true, connection_id: CONNECTION, session_id: null,
+      agent_name: 'Claude Code', local_id: CONVERSATION, token: 'dvs_test', mcp_url: url,
+    }), { mode: 0o600 })
+    calls = []
+  }
+  function run(mode, input) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [HOOK, mode], {
+        env: { PATH: process.env.PATH, HOME: home, CLAUDE_CODE_SESSION_ID: CONVERSATION },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      child.on('error', reject)
+      child.on('exit', (code) => resolve(code))
+      child.stdin.end(JSON.stringify({ session_id: CONVERSATION, ...input }))
+    })
+  }
+  const marker = () => {
+    try { return JSON.parse(fs.readFileSync(turnMarkerPath(CONNECTION, connections), 'utf8')) } catch { return null }
+  }
+
+  it('lets a typed prompt through without a pickup report, leaving the poller to send it', async () => {
+    seed()
+    assert.equal(await run('user_prompt', { prompt: 'Rename the helper and rerun the tests', origin: { kind: 'composer' } }), 0)
+    assert.deepEqual(calls.filter((call) => call.name === 'report_pickup'), [], 'no pickup report holds the prompt')
+    // The turn is open as an unpicked terminal turn, so the poller picks it up.
+    assert.deepEqual(marker()?.workSubject, { kind: 'terminal' })
+    assert.notEqual(marker()?.pickedUp, true)
+    // Working shows from the heartbeat the turn already sends.
+    const beat = calls.find((call) => call.name === 'heartbeat_connection')
+    assert.equal(beat?.args.busy, true)
+    assert.deepEqual(beat?.args.work_subject, { kind: 'terminal' })
+  })
+
+  it('reports a turn Claude Code resumed after a usage limit as the agent\'s own work', async () => {
+    seed()
+    const resumed = 'Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.'
+    assert.equal(await run('user_prompt', { prompt: resumed, origin: { kind: 'auto-continuation' } }), 0)
+    const beat = calls.find((call) => call.name === 'heartbeat_connection')
+    assert.equal(beat?.args.busy, true)
+    assert.deepEqual(beat?.args.work_subject, { kind: 'terminal' }, 'a busy report with no subject would open nothing')
+    assert.equal(marker()?.ownWork, true)
+    // Nothing is said in any room on the agent's behalf, and no room message is
+    // started by work the agent resumed by itself.
+    assert.deepEqual(calls.filter((call) => call.name === 'post_session_message'), [])
+    assert.deepEqual(calls.filter((call) => call.name === 'report_pickup' && call.args.command_turn_id), [])
   })
 })

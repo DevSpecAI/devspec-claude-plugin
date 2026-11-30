@@ -15,7 +15,6 @@ import { after, describe, it } from 'node:test'
 import {
   delegatedChildren,
   delegationEvent,
-  delegationText,
   deliveredPicture,
   ensureTrailState,
   latestDeliveredCommand,
@@ -23,7 +22,8 @@ import {
   recordDeliveredPicture,
   turnIdentity,
 } from './delegation-trail.mjs'
-import { recordOwnedEnd, recordOwnedLaunch, stillAlive, subagentStillWaiting, turnMarkerPath, updateDelegationTrail } from './mirror-turn.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
+import { ownedWorkPath, recordOwnedEnd, recordOwnedLaunch, stillAlive, subagentStillWaiting, turnMarkerPath, updateDelegationTrail } from './mirror-turn.mjs'
 
 const CONNECTION = '11111111-2222-4333-8444-555555555555'
 const SESSION = '86e8b437-8c8e-4882-b1e7-24b4a2aeb7c6'
@@ -105,10 +105,6 @@ describe('delegationEvent — one nested group the Activity panel already render
     assert.equal(event.summary, '2 agents finished')
     assert.equal(event.completedAt, new Date(T0 + 60_500).toISOString())
     assert.equal(event.durationMs, 60_500)
-    // The text only ever grows, so the server's prefix fold keeps it whole.
-    const text = delegationText(lines, 1)
-    assert.equal(text, ['Delegated work', '- Started review docs', '- Started run checks', '- review docs finished after 45s', '- run checks finished after 60s'].join('\n'))
-    assert.ok(text.startsWith(delegationText(lines.slice(0, 3), 1)))
   })
 
   it('a turn that delegated nothing has no group', () => {
@@ -175,7 +171,9 @@ describe('updateDelegationTrail — what reaches post_session_message', () => {
       assert.equal(request.arguments.connection_id, CONNECTION)
       assert.equal(request.arguments.command_turn_id, TURN_ID)
       assert.equal(request.arguments.command_message_id, MESSAGE_ID)
-      assert.ok(request.arguments.message.length > 0, 'a trail post must carry text')
+      // Activity only: DevSpec keeps no text copy of agents' work (task 6b502a81, decision 3839fbf6).
+      assert.equal(request.arguments.message, undefined)
+      assert.equal(request.arguments.work_trail, undefined)
     }
     assert.equal(calls[0].arguments.trail_events[0].children[0].status, 'running')
     assert.equal(calls[1].arguments.trail_events[0].children[0].status, 'completed')
@@ -287,6 +285,69 @@ describe('updateDelegationTrail — what reaches post_session_message', () => {
     assert.equal(calls.length, 0)
     assert.equal(ensureTrailState(CONNECTION, { dir, turn: startedAt, resolveIdentity: () => null }), null)
   })
+
+  it('preserves and surfaces full structured refusal details on thrown McpToolRefusalError and skipped deliveries (requirement 4e32d1a5)', async () => {
+    const dir = tempDir()
+    const startedAt = T0 + 300
+    fs.writeFileSync(turnMarkerPath(CONNECTION, dir), JSON.stringify({ startedAt }))
+    fs.writeFileSync(path.join(dir, `${CONNECTION}.inbox.jsonl`), canonicalCommands(T0) + '\n')
+    const state = { connection_id: CONNECTION, session_id: SESSION }
+    const auth = { token: 'dvs_secret_token_value', mcpUrl: 'https://api.devspec.example/api/mcp' }
+    const marker = { startedAt }
+    recordOwnedLaunch(CONNECTION, { id: 'a1', kind: 'subagent', label: 'review' }, { dir, now: startedAt + 1_000 })
+
+    const details = {
+      error: 'Trail update refused',
+      attempt_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      reason: 'attempt_finalized',
+      retryable: false,
+    }
+    const stderrChunks = []
+    const origWrite = process.stderr.write
+    process.stderr.write = (chunk) => {
+      stderrChunks.push(String(chunk))
+      return true
+    }
+    let thrownRes
+    let skippedRes
+    try {
+      thrownRes = await updateDelegationTrail(state, {
+        dir,
+        marker,
+        auth,
+        call: async () => {
+          throw new McpToolRefusalError(JSON.stringify(details), details)
+        },
+      })
+      const skippedPayload = {
+        delivery: {
+          status: 'skipped',
+          reason: 'no_active_attempt',
+          attempt_id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+          retryable: true,
+        },
+      }
+      skippedRes = await updateDelegationTrail(state, {
+        dir,
+        marker,
+        auth,
+        call: async () => skippedPayload,
+      })
+    } finally {
+      process.stderr.write = origWrite
+    }
+
+    assert.equal(thrownRes.posted, 0)
+    assert.deepEqual(thrownRes.refusal, details)
+    assert.equal(skippedRes.posted, 0)
+    assert.equal(skippedRes.refusal?.delivery?.attempt_id, 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff')
+    assert.equal(deliveredPicture(CONNECTION, { dir, turn: startedAt }), null)
+    const stderrText = stderrChunks.join('')
+    assert.ok(stderrText.includes('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'))
+    assert.ok(stderrText.includes('attempt_finalized'))
+    assert.ok(stderrText.includes('no_active_attempt'))
+    assert.ok(!stderrText.includes('dvs_secret_token_value'))
+  })
 })
 
 describe('subagentStillWaiting — a subagent that stops to say it is waiting has not finished', () => {
@@ -326,5 +387,28 @@ describe('stillAlive — the host stops listing a subagent while it waits on its
   })
   it('lets it go once nothing it started is listed', () => {
     assert.equal(stillAlive('acd5458b776d87b57', lines, new Set(['b1ldwo0qm', 'bj2npe9zb'])), false)
+  })
+})
+
+// Item 1feff4c8: a helper restarted with SendMessage after it ended in the same turn
+// is running again, and can end again.
+describe('a helper restarted within its turn', () => {
+  it('reads as running after the restart and ended after its second end', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-delegation-restart-'))
+    try {
+      const startedAt = T0 + 300
+      fs.writeFileSync(turnMarkerPath(CONNECTION, dir), JSON.stringify({ startedAt }))
+      const lines = () => fs.readFileSync(ownedWorkPath(CONNECTION, dir), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      recordOwnedLaunch(CONNECTION, { id: 'a19abafbc760de29e', kind: 'subagent', label: 'Stripe upgrade' }, { dir, now: startedAt + 1_000 })
+      assert.equal(recordOwnedEnd(CONNECTION, 'a19abafbc760de29e', { dir, now: startedAt + 2_000 }), true)
+      assert.equal(recordOwnedEnd(CONNECTION, 'a19abafbc760de29e', { dir, now: startedAt + 2_500 }), false)
+      recordOwnedLaunch(CONNECTION, { id: 'a19abafbc760de29e', kind: 'subagent' }, { dir, now: startedAt + 3_000 })
+      const running = delegatedChildren(lines(), startedAt)
+      assert.deepEqual(running.map((c) => [c.id, c.label, c.status]), [['a19abafbc760de29e', 'Stripe upgrade', 'running']])
+      assert.equal(recordOwnedEnd(CONNECTION, 'a19abafbc760de29e', { dir, now: startedAt + 4_000 }), true)
+      assert.equal(delegatedChildren(lines(), startedAt)[0].status, 'completed')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

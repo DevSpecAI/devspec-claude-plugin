@@ -100,7 +100,7 @@ function startPoller(stub, { turnRunning = false } = {}) {
     home,
     state: () => JSON.parse(read(`${CONNECTION}.json`) || '{}'),
     inboxLines: () => read(`${CONNECTION}.inbox.jsonl`).split('\n').filter(Boolean),
-    turnMarked: () => fs.existsSync(path.join(dir, `${CONNECTION}.turn`)),
+    turnMarker: () => read(`${CONNECTION}.turn`),
     stderr: () => stderr,
     stop: () => { child.kill('SIGKILL'); fs.rmSync(home, { recursive: true, force: true }) },
   }
@@ -120,8 +120,6 @@ function startWaitStream(poller) {
   const closed = new Promise((resolve) => child.once('close', resolve))
   return {
     checkJobs: () => stdout.split('\n').slice(0, -1).map((line) => JSON.parse(line)).filter((event) => event.type === 'check_job'),
-    /** How many deliveries each pass over the inbox made, as the stream counted them. */
-    passes: () => [...stderr.matchAll(/streamed wake \((\d+) msg\)/g)].map((match) => Number(match[1])),
     stderr: () => stderr,
     stop: async () => { child.kill('SIGKILL'); await closed },
   }
@@ -151,7 +149,7 @@ describe('check jobs through the running poller (item f7b8c8d3)', () => {
 
       // Busy is the agent's turn, which the wake starts through Claude Code's own
       // prompt hook: delivery alone never says Working.
-      assert.equal(poller.turnMarked(), false)
+      assert.equal(poller.turnMarker(), '')
       assert.ok(polls.every((poll) => poll.args.busy !== true))
     } finally {
       poller.stop()
@@ -173,16 +171,16 @@ describe('check jobs through the running poller (item f7b8c8d3)', () => {
     }
     const stub = await stubServer([job, second])
     const poller = startPoller(stub, { turnRunning: true })
+    const turnMarker = poller.turnMarker()
     const stream = startWaitStream(poller)
     try {
-      assert.ok(await until(() => stream.checkJobs().length === 2), `${poller.stderr()}\n${stream.stderr()}`)
+      assert.notEqual(turnMarker, '')
+      assert.ok(await until(() => stream.checkJobs().length >= 2), `${poller.stderr()}\n${stream.stderr()}`)
       stub.world.quiet = true
       const delivered = stream.checkJobs()
+      // Stdout is the wake contract. The separate stderr diagnostic can arrive later.
+      // The preloaded-inbox case in devspec-remote-wait.test.mjs proves single-pass delivery.
       assert.deepEqual(delivered.map((event) => event.check_job_id), [job.check_job_id, second.check_job_id])
-      // Both were handed over as they landed in the inbox, with the turn still running:
-      // neither waited for a turn of its own. (That records already waiting go in ONE
-      // pass is pinned in devspec-remote-wait.test.mjs, where the inbox is written first.)
-      assert.equal(stream.passes().reduce((sum, count) => sum + count, 0), 2)
       for (const event of delivered) {
         // What a helper needs to take the job, and where the ruling instruction is,
         // before anything has been claimed.
@@ -190,7 +188,7 @@ describe('check jobs through the running poller (item f7b8c8d3)', () => {
         assert.ok(event.content.includes(CHECK_JOB_HELPERS_RULE))
       }
       // The turn that was running is still running: delivery ended and opened nothing.
-      assert.equal(poller.turnMarked(), true)
+      assert.equal(poller.turnMarker(), turnMarker)
       await new Promise((resolve) => setTimeout(resolve, 200))
       assert.equal(stream.checkJobs().length, 2, 'each is delivered once')
     } finally {

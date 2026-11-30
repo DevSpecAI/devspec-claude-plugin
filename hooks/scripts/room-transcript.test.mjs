@@ -181,6 +181,24 @@ describe('remote-ingress 1.6.0 on the wire', () => {
     assert.equal(normalizeRemoteIngressV1(withoutRoom, CONN).ok, false)
   })
 
+  it('delivers the command and keeps a related room only once, even across reloads', () => {
+    const dir = tmpDir()
+    const ref = { kind: 'session', id: id(7), title: 'Earlier room', relation: 'referenced', creator: null, reason: 'Same work' }
+    const inventory = { version: 1, advisory: true, status: 'available', as_of: at(1), revision: `sha256:${'a'.repeat(64)}`, truncated: false, entries: [{ ...ref, status: null }] }
+    const input = page({ commands: [command(1)], extra: { session_activity: inventory } })
+    const result = normalizeRemoteIngressV1(input, CONN)
+    assert.equal(result.wake, true)
+    const store = createTranscriptStore(CONN, SESSION)
+    for (let i = 0; i < 2; i++) observeSessionActivity(store, result.envelope.session_activity)
+    persistTranscriptStore(store, { dir })
+    assert.deepEqual(sessionActivityView(loadTranscriptStore(CONN, SESSION, { dir })).items, [ref])
+    inventory.status = 'unavailable' // contradicts the nonempty list
+    const degraded = normalizeRemoteIngressV1(input, CONN)
+    assert.equal(degraded.wake, true)
+    assert.deepEqual(degraded.envelope.session_activity.entries, [])
+    assert.equal(normalizeRemoteIngressV1(input, OTHER_AGENT).ok, false)
+  })
+
   it('rejects pages that would poison a copy', () => {
     const bad = [
       // a tombstone delivered as a command
@@ -191,8 +209,6 @@ describe('remote-ingress 1.6.0 on the wire', () => {
       page({ entries: [entry(1)], room: { coverage: coverage(1, 1), open_check: [{ message_id: id(9), state: 'final' }] } }),
       // acknowledging a total while pages remain
       page({ entries: [entry(1)], room: { deletions: { message_ids: [id(5)], truncated: true, total: 900, seen: { through: { deleted_at: at(5), message_id: id(5) }, total: 900 } } } }),
-      // an unavailable inventory that still asserts entries
-      page({ entries: [entry(1)], extra: { session_activity: { version: 1, advisory: true, status: 'unavailable', as_of: at(1), revision: null, entries: [{ kind: 'memory', id: id(7), title: 'x', status: null, relation: 'produced', creator: null }], truncated: false } } }),
     ]
     for (const ingress of bad) assert.equal(normalizeRemoteIngressV1(ingress, CONN).ok, false)
   })
